@@ -3425,7 +3425,14 @@ class Deconvolution(object):
             # Unknown modes
             if modes_in is not None:
                 self.logger.info(f"Using provided initial modes...")
-                modes = modes_in.clone().detach().to(self.device).requires_grad_(True)
+                # modes_in holds the modes of every sequence (sequence x step with time, as self.modes): each batch
+                # takes its own rows, as obj_in. Passed whole, a fit in batches failed in compute_psfs
+                tmp = torch.as_tensor(modes_in)
+                if tmp.shape[0] == n_seq_total and n_seq_total != n_seq:
+                    tmp = tmp[torch.as_tensor(seq, device=tmp.device), ...]
+                if tmp.shape[0] != n_seq:
+                    raise ValueError(f"modes_in has {tmp.shape[0]} sequences; expected {n_seq_total} (all sequences, as self.modes)")
+                modes = tmp.clone().detach().to(self.device).requires_grad_(True)
             else:
 
                 # Unknowns for ZERNIKE/KL modes
