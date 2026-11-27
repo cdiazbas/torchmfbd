@@ -60,10 +60,10 @@ psf:
     nmax_modes : 54
     jitter : none
 
-    regularization:
-        r0_estimation_modes : [4, 20]
-        apply_after_mode : 40
-        lambda : 1.0
+    # Kolmogorov prior on the modes with r0 from the low-order modes (r0_estimation_modes [4, 20], apply_after_mode
+    # 40, lambda 1) is available but off: with this example's settings it made the object 29.6 % worse on the
+    # benchmark (synth + aniso-synth, 24 of 25 scenes worse, R 0.247 -> 0.304; T4, 2026-11-27)
+    regularization: none
 
 initialization:
     object : contrast
