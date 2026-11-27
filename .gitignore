@@ -14,6 +14,7 @@ __pycache__/
 *.png
 *.gif
 *.pdf
+*.pth
 
 # configurations written by the reproducibility scripts for each run
 reproducibility*/**/tmp*.yaml

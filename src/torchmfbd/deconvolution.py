@@ -30,7 +30,7 @@ import time
 import scipy.optimize as optim
 from astropy.io import fits
 from einops import rearrange
-from torchmfbd.vae import ConvVAE2D
+from torchmfbd.vae import ConvVAE2D, LinearVAE
 import importlib.resources
 from concurrent.futures import ThreadPoolExecutor
 try:
@@ -160,8 +160,9 @@ class Deconvolution(object):
         self.remove_gradient_apodization = self.config['images']['remove_gradient_apodization']
 
         self.psf_model = self.config['psf']['model']
+        self.is_vae = self.psf_model.lower() in ['linear_vae', 'nonlinear_vae']
 
-        if self.psf_model.lower() in ['nmf', 'vae'] and self.use_jitter != 'none':
+        if (self.psf_model.lower() == 'nmf' or self.is_vae) and self.use_jitter != 'none':
             raise ValueError(f"psf.jitter = {self.use_jitter} is only implemented for the zernike and kl PSF models, not for {self.psf_model}")
 
         self.loss_type = self.config['optimization']['loss_type']
@@ -277,13 +278,21 @@ class Deconvolution(object):
         if self.remove_tt:
             self.logger.info(f"Tip-tilt will be removed from the modes during optimization")
 
+        self.mode_regularization = False
+        if self.config['psf']['regularization'] != 'none':
+            self.logger.info(f"Using regularization for the PSF modes")
+            self.lambda_kol = self.config['psf']['regularization']['lambda']
+            self.r0_estimation_modes = self.config['psf']['regularization']['r0_estimation_modes']
+            self.apply_after_mode = self.config['psf']['regularization']['apply_after_mode']
+            if self.lambda_kol > 0.0:
+                self.mode_regularization = True            
        
     def _define_basis(self, n_modes=None):
 
         if n_modes is not None:
             self.n_modes = n_modes
 
-        if self.psf_model.lower() not in ['zernike', 'kl', 'nmf', 'vae']:
+        if self.psf_model.lower() not in ['zernike', 'kl', 'nmf', 'linear_vae', 'nonlinear_vae']:
             raise ValueError(f"psf model '{self.psf_model}' is not available in the spatially invariant deconvolution (pca is only implemented in DeconvolutionSV)")
 
         if self.psf_model.lower() in ['zernike', 'kl']:
@@ -355,7 +364,7 @@ class Deconvolution(object):
             ind_wavelengths.append(unique_wavelengths.index(w))
 
         # The VAE PSF does not depend on the wavelength: objects at different wavelengths would share it
-        if self.psf_model.lower() == 'vae' and len(unique_wavelengths) > 1:
+        if self.is_vae and len(unique_wavelengths) > 1:
             raise ValueError(f"psf model vae gives the same PSF at every wavelength; objects at {unique_wavelengths} A need a wavefront model (zernike or kl)")
 
         # Normalize wavelengths to scale basis
@@ -402,7 +411,7 @@ class Deconvolution(object):
                     if found:
                         self.logger.info(f"Loading precomputed Zernike {filename}")
                         tmp = np.load(f"{filename}")
-                        basis = tmp['basis']           
+                        basis = tmp['basis']
                     else:                
                         self.logger.info(f"Computing Zernike modes {filename}")
                         basis = self.precalculate_zernike(overfill=overfill)
@@ -429,8 +438,11 @@ class Deconvolution(object):
                     if found:
                         self.logger.info(f"Loading precomputed KL basis: {filename}")
                         tmp = np.load(f"{filename}")
-                        basis = tmp['basis']                
+                        basis = tmp['basis']
                         self.kl_variance = tmp['variance'] if 'variance' in tmp else None
+                        if self.kl_variance is not None:
+                            self.klvar = self.kl_variance
+                            self.klvar_th = torch.tensor(self.klvar.astype('float32')).to(self.device)
                     else:
                         self.logger.info(f"Computing KL modes {filename}")
                         self.kl = kl_modes.KL()
@@ -438,6 +450,8 @@ class Deconvolution(object):
                         basis = self.kl.precalculate(npix_image = self.npix, 
                                         n_modes_max = self.n_modes,                                 
                                         overfill=overfill)
+                        self.klvar = self.kl.varKL
+                        self.klvar_th = torch.tensor(self.klvar.astype('float32')).to(self.device)
                         
                         # Add piston mode if needed                        
                         if (self.add_piston):
@@ -502,16 +516,48 @@ class Deconvolution(object):
                 
                 self.logger.info(f"  * Using {self.n_modes} modes...")
 
-            if (self.psf_model.lower() == 'vae'):                
-                self.logger.info(f"PSF model: PSF expansion in VAE modes")
+            if (self.psf_model.lower() == 'linear_vae'):                
+                self.logger.info(f"PSF model: PSF expansion in linear VAE modes")
                
+# Get a Traversable path object to the file                
+                filename = importlib.resources.files("torchmfbd").joinpath("vae", "linear_matryoshka_z_200_beta_0.1.pth")
+                
+                checkpoint = torch.load(filename, map_location=lambda storage, loc: storage, weights_only=False)
+
+                self.x_vae_mean = torch.tensor(checkpoint['x_mean'].astype('float32')).to(self.device)
+                self.x_vae_std = torch.tensor(checkpoint['x_std'].astype('float32')).to(self.device)
+                latent_dim = checkpoint['latent_dim']
+                n_pixel = checkpoint['n_pixel']
+                nested_dims = checkpoint['nested_dims']
+
+                # Model and Optimizer initialization                
+                self.model_vae = LinearVAE(in_features=n_pixel**2, latent_dim=latent_dim, nested_dims=nested_dims).to(self.device)
+
+                self.model_vae.load_state_dict(checkpoint['state_dict'])
+                self.model_vae.eval()
+
+                self.logger.info(f"VAE is trained for PSFs of size {n_pixel}x{n_pixel} pixels with latent dimension {latent_dim}")
+                if n_pixel > self.npix:
+                    self.logger.info(f"PSFs will be cropped to generate PSFs of size {self.npix}x{self.npix} pixels")
+                if n_pixel < self.npix:
+                    self.logger.info(f"PSFs will be padded to generate PSFs of size {self.npix}x{self.npix} pixels")
+                
+                self.logger.info(f"Number of VAE model parameters: {sum(p.numel() for p in self.model_vae.parameters())}")
+
+            if (self.psf_model.lower() == 'nonlinear_vae'):
+                self.logger.info(f"PSF model: PSF expansion in nonlinear VAE modes")
+                
 # Get a Traversable path object to the file
                 filename = importlib.resources.files("torchmfbd").joinpath("vae", "nonlinear_matryoshka_z_200_beta_0.1.pth")
 
                 # The checkpoint holds the decoder weights and the PSF statistics only (tensors, ints and a
                 # list), so it loads with weights_only=True; it is read once per instance
                 if getattr(self, '_vae_checkpoint', None) is None:
-                    self._vae_checkpoint = torch.load(filename, map_location=lambda storage, loc: storage, weights_only=True)
+                    try:
+                        self._vae_checkpoint = torch.load(filename, map_location=lambda storage, loc: storage, weights_only=True)
+                    except Exception:
+                        # the original's checkpoint also stores numpy arrays
+                        self._vae_checkpoint = torch.load(filename, map_location=lambda storage, loc: storage, weights_only=False)
                 checkpoint = self._vae_checkpoint
 
                 self.x_vae_mean = torch.as_tensor(checkpoint['x_mean'], dtype=torch.float32).to(self.device)
@@ -527,8 +573,9 @@ class Deconvolution(object):
                 # Model and Optimizer initialization
                 self.model_vae = ConvVAE2D(in_channels=1, img_size=n_pixel, latent_dim=latent_dim, nested_dims=nested_dims).to(self.device)
 
-                # Only the decoder is stored: the encoder is not used to generate PSFs
+                # Only the decoder generates PSFs: a checkpoint may hold the decoder alone, or the whole VAE
                 missing, unexpected = self.model_vae.load_state_dict(checkpoint['state_dict'], strict=False)
+                unexpected = [k for k in unexpected if not k.startswith('encoder')]
                 if unexpected or any(k.startswith('decoder') for k in missing):
                     raise RuntimeError(f"VAE checkpoint does not match the decoder: missing {missing}, unexpected {unexpected}")
                 self.model_vae.eval()
@@ -590,7 +637,7 @@ class Deconvolution(object):
                     self.f_x[j] = f_x
                     self.f_y[j] = f_y
                     self.diffraction_limit[j] = diffraction_limit
-
+        
         return
     
     def set_regularizations(self):
@@ -1114,7 +1161,11 @@ class Deconvolution(object):
         
         decoded_psfs = self.model_vae.decode(latent_codes)  # Shape: (n_seq, 1, H, W)
 
-        decoded_psfs = rearrange(decoded_psfs, '(ns nf) 1 h w -> ns nf h w', ns=n_seq)  # Reshape back to (n_seq, n_f, H, W)
+        if self.psf_model.lower() == 'nonlinear_vae':
+            decoded_psfs = rearrange(decoded_psfs, '(ns nf) 1 h w -> ns nf h w', ns=n_seq)  # Reshape back to (n_seq, n_f, H, W)
+
+        if self.psf_model.lower() == 'linear_vae':
+            decoded_psfs = rearrange(decoded_psfs, '(ns nf) (h w) -> ns nf h w', ns=n_seq, h=64)  # Reshape back to (n_seq, n_f, H, W)
 
         decoded_psfs = decoded_psfs * (self.x_vae_std + 1e-8) + self.x_vae_mean
 
@@ -2383,7 +2434,7 @@ class Deconvolution(object):
         if self.psf_model.lower() == 'nmf':
             return self.compute_psfs_nmf(modes[..., 0:n_active])
 
-        if self.psf_model.lower() == 'vae':
+        if self.is_vae:
             if shift is None:
                 shift = (torch.zeros(modes.shape[0:2], device=modes.device), torch.zeros(modes.shape[0:2], device=modes.device))
             sx = shift[0] - shift[0][:, 0:1]
@@ -3207,7 +3258,7 @@ class Deconvolution(object):
             self.tilt_offset = (self.motion_shifts.to(C) @ torch.linalg.inv(C).T).float().to(self.device)
 
         # Phase diversity acts on the wavefront; the nmf and vae PSFs have none
-        if self.psf_model.lower() in ['nmf', 'vae']:
+        if (self.psf_model.lower() == 'nmf' or self.is_vae):
             for i in range(self.n_o):
                 if len(self.init_frame_diversity[i]) > 1:
                     raise ValueError(f"Phase diversity ({len(self.init_frame_diversity[i])} channels for object {i}) needs a wavefront PSF model (zernike or kl), not {self.psf_model}")
@@ -3251,7 +3302,7 @@ class Deconvolution(object):
             n = max(2, (self.n_modes - 2) // 5)
             modes = np.linspace(2, self.n_modes, n).astype(int)
 
-        if self.psf_model.lower() == 'vae':
+        if self.is_vae:
             n = max(2, (self.n_modes - 2) // 5)
             modes = np.linspace(2, self.n_modes, n).astype(int)
             # modes = (self.n_modes * np.ones(n)).astype(int)
@@ -3529,14 +3580,14 @@ class Deconvolution(object):
                         self.shift_y = torch.zeros((n_seq, self.n_f), device=self.device, requires_grad=True)
 
                 # Unknowns for VAE modes: latents ~ initialization.modes_std * N(0, 1), zeros for modes_std = 0
-                if self.psf_model.lower() == 'vae':
+                if self.is_vae:
                     std = self.config['initialization']['modes_std']
                     self.logger.info(f"Initializing VAE latents with standard deviation {std}...")
                     modes = std * torch.randn((n_seq, self.n_f, self.n_modes))
                     modes = modes.to(self.device).requires_grad_(True)
 
             # VAE tip-tilt (also when the latents come from modes_in)
-            if self.psf_model.lower() == 'vae':
+            if self.is_vae:
                 shift_x = torch.zeros((n_seq, self.n_f), device=self.device, requires_grad=True)
                 shift_y = torch.zeros((n_seq, self.n_f), device=self.device, requires_grad=True)
                     
@@ -3550,7 +3601,7 @@ class Deconvolution(object):
                 if self.psf_model.lower() == 'nmf' and self.config['psf']['shift']:
                     parameters.append({'params': self.shift_x, 'lr': self.lr_modes})
                     parameters.append({'params': self.shift_y, 'lr': self.lr_modes})
-                if self.psf_model.lower() == 'vae' and self.config['psf']['shift']:
+                if self.is_vae:
                     parameters.append({'params': shift_x, 'lr': self.lr_modes})
                     parameters.append({'params': shift_y, 'lr': self.lr_modes})
                 obj = [None] * self.n_o
@@ -3567,7 +3618,7 @@ class Deconvolution(object):
                     parameters.append({'params': self.shift_x, 'lr': self.lr_modes})
                     parameters.append({'params': self.shift_y, 'lr': self.lr_modes})
 
-                if self.psf_model.lower() == 'vae' and self.config['psf']['shift']:
+                if self.is_vae:
                     parameters.append({'params': shift_x, 'lr': self.lr_modes})
                     parameters.append({'params': shift_y, 'lr': self.lr_modes})
 
@@ -3660,7 +3711,10 @@ class Deconvolution(object):
             
             self.logger.info(f"Starting optimization with {n_iterations} iterations...")
             self.logger.info(f"Learning rates: modes {self.lr_modes} - object {self.lr_obj if infer_object else 'N/A'} - psd prior {self.lr_prior if not infer_object and self.loss_type == 'marginal' else 'N/A'}")
-                
+
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, n_iterations, eta_min=0.1*self.lr_modes) \
+                if self.config['optimization']['scheduler'] == 'cosine' else None
+
             losses = torch.zeros(n_iterations, device=self.device)
 
             t = tqdm(range(n_iterations))
@@ -3727,7 +3781,7 @@ class Deconvolution(object):
                     if self.psf_model.lower() == 'nmf':
                         psf, otf = self.compute_psfs_nmf(modes[..., 0:n_active])
 
-                    if self.psf_model.lower() == 'vae':
+                    if self.is_vae:
 
                         # Remove the tip-tilt of the first frame of each sequence to avoid degeneracy in the optimization
                         shift_x_centered = shift_x.clone()
@@ -3791,6 +3845,16 @@ class Deconvolution(object):
                     loss_obj = torch.tensor(0.0).to(self.device)
                     for index in self.index_regularization['object']:
                         loss_obj += self.regularization[index](obj_filter)
+
+                    # Mode regularization
+                    if self.mode_regularization:
+                        x0 = self.r0_estimation_modes[0]
+                        x1 = self.r0_estimation_modes[1]
+                        if n_active > x0 and n_active < self.apply_after_mode:
+                            self.s = torch.mean(modes[:, :, x0:x1].detach()**2 / self.klvar_th[None, None, x0:x1])
+
+                        if n_active > self.apply_after_mode:
+                            loss += torch.mean(modes[:, :, :]**2 / (2.0 * self.s * self.klvar_th[None, None, :]))
                     
                     # Total loss
                     loss += loss_obj
@@ -3873,6 +3937,9 @@ class Deconvolution(object):
                 if self.show_object_info:
                     obj_filter = self.obj_filter_local
 
+                if scheduler is not None:
+                    scheduler.step()
+
                 # Reduce the learning rate of the PSD parameters
                 # if self.loss_type == 'marginal':
                     # opt.param_groups[1]['lr'] *= 0.99                                
@@ -3888,6 +3955,11 @@ class Deconvolution(object):
 
                 delta_modes = torch.mean(torch.abs(modes.detach() - modes_previous))
 
+                if self.mode_regularization and n_active > 10:
+                    r0 = self.config['telescope']['diameter'] / self.s**(3/5.)                    
+                else:
+                    r0 = 0.0
+                    
                 modes_previous = modes.clone().detach()
 
                 tmp['active'] = f'{n_active}'
@@ -3919,6 +3991,7 @@ class Deconvolution(object):
                 if self.use_jitter == 'slow':
                     tmp['px'] = f'{torch.min((jitter_torch[:, :, :, 0])).item():6.3f}/{torch.max((jitter_torch[:, :, :, 0])).item():6.3f}'
                     tmp['py'] = f'{torch.min((jitter_torch[:, :, :, 1])).item():6.3f}/{torch.max((jitter_torch[:, :, :, 1])).item():6.3f}'
+                tmp['r0'] = f'{r0:6.3f}'
                 tmp['L'] = f'{loss.detach().item():8.6f}'
                 t.set_postfix(ordered_dict=tmp)
                 
@@ -3949,7 +4022,7 @@ class Deconvolution(object):
             with torch.no_grad():
                 psf, otf = self.psfs_from_parameters(modes.detach(), diversity_seq, n_active_fit,
                                                      jitter=jitter_torch.detach() if self.use_jitter != 'none' else None,
-                                                     shift=(shift_x.detach(), shift_y.detach()) if self.psf_model.lower() == 'vae' else None)
+                                                     shift=(shift_x.detach(), shift_y.detach()) if self.is_vae else None)
                 
             if (infer_object):
                 
@@ -3982,7 +4055,7 @@ class Deconvolution(object):
             self.jitter_seq[i_seq] = jitter_torch.detach() if self.use_jitter != 'none' else None
             if self.psf_model.lower() == 'nmf' and self.config['psf']['shift']:
                 self.shift_seq[i_seq] = (self.shift_x.detach(), self.shift_y.detach())
-            if self.psf_model.lower() == 'vae':
+            if self.is_vae:
                 self.shift_seq[i_seq] = (shift_x.detach(), shift_y.detach())
             self.pars_s0_seq[i_seq] = self.pars_s0_out if not infer_object and self.loss_type == 'marginal' else None
             self.pars_s2_seq[i_seq] = self.pars_s2_out if not infer_object and self.loss_type == 'marginal' and 'psd' in self.config else None

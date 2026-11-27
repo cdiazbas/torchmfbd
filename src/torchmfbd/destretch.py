@@ -8,6 +8,7 @@ from tqdm import tqdm
 from einops import rearrange, repeat
 from collections import OrderedDict
 
+
 def destretch(frames,             
               ngrid=32, 
               lr=0.01,
@@ -229,7 +230,7 @@ def align(frames,
         # translation only: the rotation/scale/shear block stays the identity
         pars = torch.zeros(2, dtype=torch.float32, device=device, requires_grad=True)
         affine = torch.eye(2, 3, dtype=torch.float32, device=device)[None]
-        optimizer = torch.optim.Adam([pars], lr=lr)
+        optimizer = torch.optim.AdamW([pars], lr=lr)
     elif no_shear:
         pars = torch.zeros(3, dtype=torch.float32, device=device, requires_grad=True)
         
@@ -237,13 +238,13 @@ def align(frames,
         affine[:, 0, 0] = 1.0
         affine[:, 1, 1] = 1.0
         affine = torch.tensor(affine, device=device, requires_grad=True)        
-        optimizer = torch.optim.Adam([pars], lr=lr)
+        optimizer = torch.optim.AdamW([pars], lr=lr)
     else:        
         affine = np.zeros((1, 2, 3), dtype=np.float32)
         affine[:, 0, 0] = 1.0
         affine[:, 1, 1] = 1.0
         affine = torch.tensor(affine, device=device, requires_grad=True)        
-        optimizer = torch.optim.Adam([affine], lr=lr)
+        optimizer = torch.optim.AdamW([affine], lr=lr)
 
     # Reference frame
     ir = frames[0:1, :, :]
@@ -252,6 +253,8 @@ def align(frames,
     ir = ir - torch.mean(ir, keepdim=True, dim=(-1, -2))
     
     t = tqdm(range(n_iterations))
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, n_iterations, eta_min=0.1*lr)
     
     for loop in t:
 
@@ -267,6 +270,7 @@ def align(frames,
             affine[:, 0, 1] = -torch.sin(pars[0])
             affine[:, 1, 0] = torch.sin(pars[0])
             affine[:, 1, 1] = torch.cos(pars[0])
+
             affine[:, 0, 2] = pars[1]
             affine[:, 1, 2] = pars[2]
                 
@@ -290,10 +294,13 @@ def align(frames,
         loss = torch.mean(loss)
                         
         loss.backward()
-
+        
         optimizer.step()
 
+        scheduler.step()
+
         tmp = OrderedDict()        
+        tmp['lr'] = f'{scheduler.get_last_lr()[0]:8.6f}'
         tmp['L'] = f'{loss.item():8.6f}'
         
         t.set_postfix(ordered_dict = tmp)

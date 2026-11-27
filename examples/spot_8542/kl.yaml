@@ -60,6 +60,11 @@ psf:
     nmax_modes : 54
     jitter : none
 
+    regularization:
+        r0_estimation_modes : [4, 20]
+        apply_after_mode : 40
+        lambda : 1.0
+
 initialization:
     object : contrast
     modes_std : 0.0
