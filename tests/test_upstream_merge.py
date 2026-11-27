@@ -50,3 +50,35 @@ def test_regularization_runs_and_shrinks_modes(make_synthetic_frames):
             assert d.mode_regularization and torch.isfinite(d.s)
         out[name] = float(m[..., 2:].pow(2).mean())
     assert out["kolmogorov"] < out["none"]
+
+
+def _fit_reg(frames, lam, anneal="linear", simultaneous=2):
+    cfg = _cfg(); cfg["annealing"]["type"] = anneal
+    cfg["psf"]["regularization"] = {"lambda": lam, "r0_estimation_modes": [4, 20], "apply_after_mode": 20}
+    torch.manual_seed(0)
+    d = torchmfbd.Deconvolution(cfg)
+    d.add_frames(frames, sigma=0.01 * torch.ones(frames.shape[0], frames.shape[1]), id_object=0, id_diversity=0, diversity=0.0)
+    d.deconvolve(infer_object=False, optimizer="lbfgs", simultaneous_sequences=simultaneous, n_iterations=6)
+    return d
+
+
+def test_regularization_lambda_weights(make_synthetic_frames):
+    # lambda weights the prior: a larger lambda pulls the modes further toward the Kolmogorov variances
+    obj, frames = make_synthetic_frames(HERE / "joint.yaml", 2, 6, 0.01, seed=1)
+    rms = [float(_fit_reg(frames, lam).modes.detach()[..., 2:].pow(2).mean()) for lam in (0.1, 1.0, 10.0)]
+    assert rms[2] < rms[1] < rms[0]
+
+
+def test_regularization_without_estimation_window(make_synthetic_frames):
+    # without annealing every mode is active from the start: the r0 scale is taken from the current modes
+    obj, frames = make_synthetic_frames(HERE / "joint.yaml", 2, 6, 0.01, seed=1)
+    d = _fit_reg(frames, 1.0, anneal="none")
+    assert torch.isfinite(d.modes).all() and d.s is not None and torch.isfinite(d.s)
+
+
+def test_regularization_scale_per_batch(make_synthetic_frames):
+    # each batch estimates its own r0 scale: a sequence fitted in a batch of its own gives the same modes as alone
+    obj, frames = make_synthetic_frames(HERE / "joint.yaml", 2, 6, 0.01, seed=1)
+    both = _fit_reg(frames, 1.0, simultaneous=1).modes.detach()
+    alone = _fit_reg(frames[1:2], 1.0, simultaneous=1).modes.detach()
+    assert torch.allclose(both[1], alone[0], atol=1e-5)

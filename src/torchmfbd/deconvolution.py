@@ -279,6 +279,7 @@ class Deconvolution(object):
             self.logger.info(f"Tip-tilt will be removed from the modes during optimization")
 
         self.mode_regularization = False
+        self.s = None
         if self.config['psf']['regularization'] != 'none':
             self.logger.info(f"Using regularization for the PSF modes")
             self.lambda_kol = self.config['psf']['regularization']['lambda']
@@ -3727,6 +3728,7 @@ class Deconvolution(object):
                 n_active = self.n_modes
 
             modes_previous = modes.clone().detach()
+            self.s = None                       # the r0 scale of the mode regularization, per batch
 
             self.t0_convergence = time.time()
 
@@ -3846,15 +3848,18 @@ class Deconvolution(object):
                     for index in self.index_regularization['object']:
                         loss_obj += self.regularization[index](obj_filter)
 
-                    # Mode regularization
+                    # Mode regularization: a Gaussian prior with the Kolmogorov variance of each KL mode, scaled by
+                    # s = <a_k^2 / var_k> over the low-order modes, an estimate of (D/r0)^(5/3), weighted by lambda.
+                    # s is estimated afresh in each batch; when the annealing skips the estimation window it is taken
+                    # from the current modes
                     if self.mode_regularization:
                         x0 = self.r0_estimation_modes[0]
                         x1 = self.r0_estimation_modes[1]
-                        if n_active > x0 and n_active < self.apply_after_mode:
+                        if self.s is None or (n_active > x0 and n_active < self.apply_after_mode):
                             self.s = torch.mean(modes[:, :, x0:x1].detach()**2 / self.klvar_th[None, None, x0:x1])
 
                         if n_active > self.apply_after_mode:
-                            loss += torch.mean(modes[:, :, :]**2 / (2.0 * self.s * self.klvar_th[None, None, :]))
+                            loss += self.lambda_kol * torch.mean(modes[:, :, :]**2 / (2.0 * self.s * self.klvar_th[None, None, :]))
                     
                     # Total loss
                     loss += loss_obj
@@ -3955,7 +3960,7 @@ class Deconvolution(object):
 
                 delta_modes = torch.mean(torch.abs(modes.detach() - modes_previous))
 
-                if self.mode_regularization and n_active > 10:
+                if self.mode_regularization and n_active > 10 and self.s is not None:
                     r0 = self.config['telescope']['diameter'] / self.s**(3/5.)                    
                 else:
                     r0 = 0.0
