@@ -215,6 +215,9 @@ class Deconvolution(object):
         # Inner iterations of one LBFGS step (torch's default 20; one step costs about max_iter + line search closures)
         self.lbfgs_max_iter = int(self.config['optimization'].get('lbfgs_max_iter', 20))
 
+        # Clear the optimizer's memory when the annealing changes the number of active modes (util.reset_optimizer)
+        self.reset_on_anneal = self.config['optimization']['reset_on_anneal']
+
         # Hard bounds of the PSD exponent p (s_u ~ (1 + (v/v0)^2)^(-p/2)): unbounded, p ran to infinity
         # under LBFGS while the loss stayed finite
         self.log_p_bounds = (float(np.log(0.5)), float(np.log(10.0)))
@@ -4001,6 +4004,12 @@ class Deconvolution(object):
                 t.set_postfix(ordered_dict=tmp)
                 
                 n_active = self.anneal[loop]
+
+                # A change of the active modes is a new problem: LBFGS's curvature pairs and step scale, Adam's moments
+                # were learnt on the old one. Kept, LBFGS can carry a step scale ~1e-3 of normal into the stage, stop on
+                # its tolerances and leave the modes switched on there at zero
+                if self.reset_on_anneal and n_active != n_active_fit and loop < n_iterations - 1:
+                    util.reset_optimizer(opt)
 
                 # Freeze the PSD hyper-parameters (K, v0, p and the noise variance) once enough modes are active
                 if self.loss_type == 'marginal' and not infer_object and not psd_frozen and n_active > self.stop_psd:

@@ -72,6 +72,19 @@ class FiniteDifference(torch.nn.Module):
         b, c, h, w = im.shape        
         return F.conv2d(im.reshape(b*c, 1, h, w), self.kernel)
     
+def reset_optimizer(opt):
+    """
+    Forget what a torch optimizer has learnt about the problem: for LBFGS its curvature pairs, its step scale (H_diag)
+    and its iteration count, for Adam and AdamW their moments and step count. The parameters, the settings and the
+    learning rate stay (as a scheduler left it, so a scheduler bound to `opt` keeps stepping it). The next step is
+    that of a new optimizer of the same class and settings on the same parameters.
+
+    The solvers call it when the annealing changes the number of active modes (optimization.reset_on_anneal): the
+    problem is then another one, and the memory of the old one does not hold for it.
+    """
+    opt.state.clear()
+
+
 def sigmoid(x):
     return 1 / (1 + np.exp(-x))
 

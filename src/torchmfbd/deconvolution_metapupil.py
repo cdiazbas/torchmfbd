@@ -400,6 +400,10 @@ class DeconvolutionMetapupils(Deconvolution):
                 tmp['L'] = f'{self.loss_local.item():7.4f}'
                 t.set_postfix(ordered_dict=tmp)
 
+                # A change of the active modes is a new problem: clear the optimizer's memory of the old one
+                # (optimization.reset_on_anneal, as in Deconvolution.deconvolve)
+                if self.reset_on_anneal and self.anneal[loop] != n_active:
+                    util.reset_optimizer(opt)
                 n_active = self.anneal[loop]
                     
                 # Store the results for the current set of sequences

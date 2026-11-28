@@ -65,6 +65,11 @@ def _check_config(config):
     if "lr_prior" not in config["optimization"]:
         config["optimization"]["lr_prior"] = 0.02
 
+    if "reset_on_anneal" not in config["optimization"]:
+        config["optimization"]["reset_on_anneal"] = False
+    if not isinstance(config["optimization"]["reset_on_anneal"], bool):
+        raise ValueError(f"Invalid value for optimization.reset_on_anneal. It is {config['optimization']['reset_on_anneal']} but should be true or false")
+
     if "jitter" not in config["psf"]:
         config["psf"]["jitter"] = 'none'
 
