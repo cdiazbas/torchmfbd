@@ -3715,7 +3715,7 @@ class Deconvolution(object):
             if optimizer not in ['lbfgs', 'adam', 'adamw', 'cg']:
                 raise ValueError(f"Optimizer {optimizer} not supported")
             
-            if self.reset_on_anneal and isinstance(opt, torch.optim.Adam):
+            if self.reset_on_anneal and isinstance(opt, (torch.optim.Adam, torch.optim.AdamW)):
                 self.logger.info(f"optimization.reset_on_anneal = {self.reset_on_anneal}: applies to LBFGS; Adam's moments are kept at the annealing")
             self.logger.info(f"Starting optimization with {n_iterations} iterations...")
             self.logger.info(f"Learning rates: modes {self.lr_modes} - object {self.lr_obj if infer_object else 'N/A'} - psd prior {self.lr_prior if not infer_object and self.loss_type == 'marginal' else 'N/A'}")

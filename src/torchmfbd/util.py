@@ -101,7 +101,7 @@ def anneal_reset(opt, policy, memory, collapse=1e-3):
     LBFGS: policy False keeps its memory, True clears it, 'collapse' clears it only if its step scale fell below
     `collapse` times its value at the previous change, so that a fit whose memory is sound runs as with False.
     `memory` is a dict the caller keeps for one optimizer (empty at its creation).
-    Adam and AdamW (torch's AdamW is an Adam): never cleared, whatever the policy. The moments of the modes switched on
+    Adam and AdamW (both named: AdamW subclasses Adam only from torch 2.6): never cleared, whatever the policy. The moments of the modes switched on
     are zero anyway and their first steps are 0.5-0.8 of the learning rate; clearing the moments of the fitted modes
     kicks each of them by a full learning rate and raised the final loss in 25 of 25 benchmark scenes and 16 of 16 real
     tiles (night 12, item A).
@@ -114,7 +114,7 @@ def anneal_reset(opt, policy, memory, collapse=1e-3):
     is not updated again: the new modes do not move until it recovers, or never (2 of the 14: a stalled fit). Healthy
     fits changed their step scale by at most x15 between outer iterations in the same measurement.
     """
-    if not policy or isinstance(opt, torch.optim.Adam):
+    if not policy or isinstance(opt, (torch.optim.Adam, torch.optim.AdamW)):
         return False
     if policy == 'collapse' and isinstance(opt, torch.optim.LBFGS):
         h = lbfgs_step_scale(opt)
