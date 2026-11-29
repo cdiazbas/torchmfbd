@@ -67,8 +67,8 @@ def _check_config(config):
 
     if "reset_on_anneal" not in config["optimization"]:
         config["optimization"]["reset_on_anneal"] = False
-    if not isinstance(config["optimization"]["reset_on_anneal"], bool):
-        raise ValueError(f"Invalid value for optimization.reset_on_anneal. It is {config['optimization']['reset_on_anneal']} but should be true or false")
+    if not (isinstance(config["optimization"]["reset_on_anneal"], bool) or config["optimization"]["reset_on_anneal"] == "collapse"):
+        raise ValueError(f"Invalid value for optimization.reset_on_anneal. It is {config['optimization']['reset_on_anneal']} but should be true, false or collapse")
 
     if "jitter" not in config["psf"]:
         config["psf"]["jitter"] = 'none'

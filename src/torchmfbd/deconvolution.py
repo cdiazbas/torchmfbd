@@ -215,7 +215,7 @@ class Deconvolution(object):
         # Inner iterations of one LBFGS step (torch's default 20; one step costs about max_iter + line search closures)
         self.lbfgs_max_iter = int(self.config['optimization'].get('lbfgs_max_iter', 20))
 
-        # Clear the optimizer's memory when the annealing changes the number of active modes (util.reset_optimizer)
+        # What to do with the optimizer's memory when the annealing changes the number of active modes (util.anneal_reset)
         self.reset_on_anneal = self.config['optimization']['reset_on_anneal']
 
         # Hard bounds of the PSD exponent p (s_u ~ (1 + (v/v0)^2)^(-p/2)): unbounded, p ran to infinity
@@ -3741,6 +3741,7 @@ class Deconvolution(object):
             last_good = [p.detach().clone() for g in opt.param_groups for p in g['params']]
             psd_frozen = False
             n_small, n_active_previous = 0, -1
+            anneal_memory = {}                  # util.anneal_reset's record of this optimizer
                 
             for loop in t:
                                 
@@ -4006,10 +4007,10 @@ class Deconvolution(object):
                 n_active = self.anneal[loop]
 
                 # A change of the active modes is a new problem: LBFGS's curvature pairs and step scale, Adam's moments
-                # were learnt on the old one. Kept, LBFGS can carry a step scale ~1e-3 of normal into the stage, stop on
-                # its tolerances and leave the modes switched on there at zero
-                if self.reset_on_anneal and n_active != n_active_fit and loop < n_iterations - 1:
-                    util.reset_optimizer(opt)
+                # were learnt on the old one. Kept, LBFGS can carry a step scale ~1e-5 of normal into the stage, stop on
+                # its tolerances and leave the modes switched on there at zero (util.anneal_reset)
+                if n_active != n_active_fit and loop < n_iterations - 1:
+                    util.anneal_reset(opt, self.reset_on_anneal, anneal_memory)
 
                 # Freeze the PSD hyper-parameters (K, v0, p and the noise variance) once enough modes are active
                 if self.loss_type == 'marginal' and not infer_object and not psd_frozen and n_active > self.stop_psd:

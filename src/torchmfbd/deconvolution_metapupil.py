@@ -283,6 +283,7 @@ class DeconvolutionMetapupils(Deconvolution):
         _, self.psf_diffraction_ft = self.compute_psf_diffraction()
 
         n_active = 2
+        anneal_memory = {}                      # util.anneal_reset's record of the optimizer
 
         active_per_height = [n_active] * self.n_heights
         
@@ -402,8 +403,8 @@ class DeconvolutionMetapupils(Deconvolution):
 
                 # A change of the active modes is a new problem: clear the optimizer's memory of the old one
                 # (optimization.reset_on_anneal, as in Deconvolution.deconvolve)
-                if self.reset_on_anneal and self.anneal[loop] != n_active:
-                    util.reset_optimizer(opt)
+                if self.anneal[loop] != n_active:
+                    util.anneal_reset(opt, self.reset_on_anneal, anneal_memory)
                 n_active = self.anneal[loop]
                     
                 # Store the results for the current set of sequences

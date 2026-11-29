@@ -2,7 +2,8 @@
 when the annealing changes the number of active modes, and only then. With it off (the default) the fit is the one of
 the code before the key existed: util.reset_optimizer is never called. util.reset_optimizer leaves an optimizer that
 steps exactly as a new one of the same class and settings on the same parameters, and a scheduler bound to it keeps
-stepping it."""
+stepping it. With 'collapse' LBFGS's memory is cleared only when its step scale fell below 1e-3 of its value at the
+previous change; a fit whose step scale never collapses is then the fit with the option off, bit for bit."""
 import copy
 from pathlib import Path
 import pytest
@@ -178,3 +179,57 @@ def test_invalid_value_is_refused(value):
     cfg["optimization"]["reset_on_anneal"] = value
     with pytest.raises(ValueError, match="reset_on_anneal"):
         configuration._check_config(cfg)
+
+
+@pytest.mark.parametrize("value", ["Collapse", "always", 0])
+def test_other_strings_are_refused(value):
+    cfg = _cfg(reset=True)
+    cfg["optimization"]["reset_on_anneal"] = value
+    with pytest.raises(ValueError, match="reset_on_anneal"):
+        configuration._check_config(cfg)
+
+
+def test_collapse_is_accepted():
+    assert configuration._check_config(_cfg(reset="collapse"))["optimization"]["reset_on_anneal"] == "collapse"
+
+
+@pytest.mark.parametrize("optimizer", ["lbfgs", "adam"])
+def test_collapse_keeps_a_sound_memory_bit_for_bit(frames, record, optimizer):
+    # the small problem's step scale never collapses: 'collapse' clears nothing and the fit is the one with the option off
+    off = _fit(frames, _cfg(reset=False), optimizer=optimizer)
+    on = _fit(frames, _cfg(reset="collapse"), optimizer=optimizer)
+    assert record["resets"] == []
+    assert torch.equal(off.modes, on.modes) and torch.equal(off.obj[0], on.obj[0])
+
+
+def test_collapse_rule():
+    x = torch.linspace(-1.0, 2.0, 6).requires_grad_(True)
+    opt = torch.optim.LBFGS([x], lr=0.5, max_iter=5, line_search_fn="strong_wolfe")
+    memory = {}
+    assert util.lbfgs_step_scale(opt) is None
+    assert not util.anneal_reset(opt, "collapse", memory) and memory["step_scale"] is None
+    for _ in range(2):
+        opt.step(_closure(opt, x))
+    h = util.lbfgs_step_scale(opt)
+    assert h is not None and h > 0
+    # first change: the scale is recorded, nothing cleared
+    assert not util.anneal_reset(opt, "collapse", memory) and memory["step_scale"] == h
+    # a drop by x2 is kept, a drop by x1e4 (as in the stalled fits) clears the memory
+    opt.state[opt._params[0]]["H_diag"] = torch.tensor(0.5 * h)
+    assert not util.anneal_reset(opt, "collapse", memory) and len(opt.state) > 0
+    opt.state[opt._params[0]]["H_diag"] = torch.tensor(0.5 * h * 1e-4)
+    assert util.anneal_reset(opt, "collapse", memory) and len(opt.state) == 0 and memory["step_scale"] is None
+    # policies False and True
+    opt.step(_closure(opt, x))
+    assert not util.anneal_reset(opt, False, {}) and len(opt.state) > 0
+    assert util.anneal_reset(opt, True, {}) and len(opt.state) == 0
+
+
+def test_collapse_leaves_adam_alone():
+    x = torch.linspace(-1.0, 2.0, 6).requires_grad_(True)
+    opt = torch.optim.Adam([x], lr=0.05)
+    opt.step(_closure(opt, x))
+    memory = {}
+    for _ in range(3):
+        assert not util.anneal_reset(opt, "collapse", memory)
+    assert len(opt.state) > 0
