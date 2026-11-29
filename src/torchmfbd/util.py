@@ -109,10 +109,10 @@ def anneal_reset(opt, policy, memory, collapse=1e-3):
     not measured.
 
     The pair LBFGS forms across a change mixes a step in the old modes with the gradient of the new ones; its step
-    scale can then drop by 1e5 (2 -> 5 modes, 8 of 141 fits measured on real and synthetic bursts, 2026-11-28), and
-    while the steps stay too small to pass the curvature test the memory is never updated again: the new modes do not
-    move until it recovers, or never (a stalled fit). Healthy fits changed their step scale by less than x32 between
-    outer iterations in the same measurement.
+    scale can then drop by 1e5 (at the first switch, in 14 of 176 traced fits of real and synthetic bursts on a T4,
+    2026-11-28/29: drops of x1.9e5 to x8.6e5), and while the steps stay too small to pass the curvature test the memory
+    is not updated again: the new modes do not move until it recovers, or never (2 of the 14: a stalled fit). Healthy
+    fits changed their step scale by at most x15 between outer iterations in the same measurement.
     """
     if not policy or isinstance(opt, torch.optim.Adam):
         return False
