@@ -37,6 +37,9 @@ optimization:
     lr_prior : 0.08
     loss_type: joint
     filter_loss: wiener_time
+    # What LBFGS does with its memory when the annealing switches more modes on (docs: config): clear it only if its step
+    # scale collapsed (by 1e5 at the first switch in 8 of 141 fits measured; 2 of them stalled with the higher modes at zero)
+    reset_on_anneal: collapse
     show_object_info: False
 
 regularization:

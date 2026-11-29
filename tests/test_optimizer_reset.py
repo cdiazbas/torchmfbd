@@ -1,8 +1,8 @@
 """optimization.reset_on_anneal: the optimizer forgets its memory (LBFGS's curvature pairs and step scale, Adam's moments)
-when the annealing changes the number of active modes, and only then. With it off (the default) the fit is the one of
-the code before the key existed: util.reset_optimizer is never called. util.reset_optimizer leaves an optimizer that
+when the annealing changes the number of active modes, and only then. With it off the fit is the one of the code before
+the key existed: util.reset_optimizer is never called. util.reset_optimizer leaves an optimizer that
 steps exactly as a new one of the same class and settings on the same parameters, and a scheduler bound to it keeps
-stepping it. With 'collapse' LBFGS's memory is cleared only when its step scale fell below 1e-3 of its value at the
+stepping it. With 'collapse' (the default) LBFGS's memory is cleared only when its step scale fell below 1e-3 of its value at the
 previous change; a fit whose step scale never collapses is then the fit with the option off, bit for bit."""
 import copy
 from pathlib import Path
@@ -76,13 +76,18 @@ def test_reset_exactly_when_the_active_modes_change(frames, record, optimizer):
     assert record["steps"] == 8
 
 
-@pytest.mark.parametrize("value", [None, False])
-def test_off_never_resets(frames, record, value):
+@pytest.mark.parametrize("value", [None, False, "collapse"])
+def test_no_reset_without_a_collapse(frames, record, value):
+    # off, and the default 'collapse' on a fit whose step scale never collapses
     _fit(frames, _cfg(reset=value))
     assert record["resets"] == []
 
 
-def test_off_is_the_default_bit_for_bit(frames):
+def test_default_is_collapse():
+    assert configuration._check_config(_cfg())["optimization"]["reset_on_anneal"] == "collapse"
+
+
+def test_default_is_off_bit_for_bit_without_a_collapse(frames):
     a = _fit(frames, _cfg())
     b = _fit(frames, _cfg(reset=False))
     assert torch.equal(a.modes, b.modes) and torch.equal(a.obj[0], b.obj[0])
