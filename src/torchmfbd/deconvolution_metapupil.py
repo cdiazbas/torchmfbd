@@ -284,6 +284,8 @@ class DeconvolutionMetapupils(Deconvolution):
 
         n_active = 2
         anneal_memory = {}                      # util.anneal_reset's record of the optimizer
+        if self.reset_on_anneal and isinstance(opt, torch.optim.Adam):
+            self.logger.info(f"optimization.reset_on_anneal = {self.reset_on_anneal}: applies to LBFGS; Adam's moments are kept at the annealing")
 
         active_per_height = [n_active] * self.n_heights
         

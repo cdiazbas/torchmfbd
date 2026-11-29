@@ -1,5 +1,5 @@
 """optimization.reset_on_anneal: the optimizer forgets its memory (LBFGS's curvature pairs and step scale, Adam's moments)
-when the annealing changes the number of active modes, and only then. With it off the fit is the one of the code before
+when the annealing changes the number of active modes, and only then. Adam's and AdamW's moments are never cleared. With it off the fit is the one of the code before
 the key existed: util.reset_optimizer is never called. util.reset_optimizer leaves an optimizer that
 steps exactly as a new one of the same class and settings on the same parameters, and a scheduler bound to it keeps
 stepping it. With 'collapse' (the default) LBFGS's memory is cleared only when its step scale fell below 1e-3 of its value at the
@@ -66,9 +66,8 @@ def _active_per_step(anneal):
     return [int(anneal[0])] + [int(a) for a in anneal[:-1]]
 
 
-@pytest.mark.parametrize("optimizer", ["lbfgs", "adam"])
-def test_reset_exactly_when_the_active_modes_change(frames, record, optimizer):
-    d = _fit(frames, _cfg(reset=True), optimizer=optimizer, n_iterations=8)
+def test_reset_exactly_when_the_active_modes_change(frames, record):
+    d = _fit(frames, _cfg(reset=True), optimizer="lbfgs", n_iterations=8)
     active = _active_per_step(d.anneal)
     expected = [k for k in range(1, len(active)) if active[k] != active[k - 1]]
     assert len(expected) >= 3, active
@@ -157,25 +156,25 @@ def test_scheduler_still_steps_the_optimizer(frames, record, monkeypatch):
     assert sched.optimizer.param_groups[0]["lr"] == pytest.approx(0.1 * d.lr_modes, rel=1e-6)
 
 
-def test_adam_moments_cleared(frames, monkeypatch):
+@pytest.mark.parametrize("optimizer", ["adam", "adamw"])
+@pytest.mark.parametrize("value", [True, "collapse"])
+def test_adam_moments_never_cleared(frames, record, monkeypatch, optimizer, value):
+    # Adam's and AdamW's moments are kept at the annealing whatever the option says (night 12, item A): the step count
+    # before each step runs 0, 1, 2, ... and the fit is the one with the option off
     seen = []
-    step = torch.optim.Adam.step
+    cls = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[optimizer]
+    step = cls.step                     # torch wraps a class's step at its first instance: patch the class itself
 
     def peek(self, *a, **kw):
         p = self.param_groups[0]["params"][0]
         seen.append(int(self.state[p]["step"]) if p in self.state else 0)
         return step(self, *a, **kw)
-    monkeypatch.setattr(torch.optim.Adam, "step", peek)
-    d = _fit(frames, _cfg(reset=True), optimizer="adam", n_iterations=8)
-    active = _active_per_step(d.anneal)
-    # the step count before each step: 0 at the first step and after each change of the active modes
-    expected, n = [], 0
-    for k in range(len(active)):
-        if k > 0 and active[k] != active[k - 1]:
-            n = 0
-        expected.append(n)
-        n += 1
-    assert seen == expected, (active, seen)
+    monkeypatch.setattr(cls, "step", peek)
+    on = _fit(frames, _cfg(reset=value), optimizer=optimizer, n_iterations=8)
+    assert seen == list(range(8)), seen
+    assert record["resets"] == []
+    off = _fit(frames, _cfg(reset=False), optimizer=optimizer, n_iterations=8)
+    assert torch.equal(off.modes, on.modes) and torch.equal(off.obj[0], on.obj[0])
 
 
 @pytest.mark.parametrize("value", ["yes", 1, None])
@@ -230,11 +229,31 @@ def test_collapse_rule():
     assert util.anneal_reset(opt, True, {}) and len(opt.state) == 0
 
 
-def test_collapse_leaves_adam_alone():
+@pytest.mark.parametrize("cls", [torch.optim.Adam, torch.optim.AdamW])
+@pytest.mark.parametrize("value", [False, True, "collapse"])
+def test_anneal_reset_leaves_adam_alone(cls, value):
     x = torch.linspace(-1.0, 2.0, 6).requires_grad_(True)
-    opt = torch.optim.Adam([x], lr=0.05)
+    opt = cls([x], lr=0.05)
     opt.step(_closure(opt, x))
     memory = {}
     for _ in range(3):
-        assert not util.anneal_reset(opt, "collapse", memory)
+        assert not util.anneal_reset(opt, value, memory)
     assert len(opt.state) > 0
+
+
+@pytest.mark.parametrize("value, cleared", [(False, False), (True, True), ("collapse", True)])
+def test_other_optimizers_are_restarted(value, cleared):
+    # optimizers with neither a step scale nor moments (the conjugate gradients of ncg_optimizer; SGD with momentum
+    # stands in for them here) are restarted unless the option is off
+    x = torch.linspace(-1.0, 2.0, 6).requires_grad_(True)
+    opt = torch.optim.SGD([x], lr=0.01, momentum=0.9)
+    opt.step(_closure(opt, x))
+    assert util.anneal_reset(opt, value, {}) is cleared
+    assert (len(opt.state) == 0) is cleared
+
+
+def test_cg_without_its_package_warns(frames, monkeypatch):
+    import torchmfbd.deconvolution as deconvolution
+    monkeypatch.setattr(deconvolution, "NGC_OPTIMIZER", False)
+    with pytest.warns(RuntimeWarning, match="ncg_optimizer"):
+        _fit(frames, _cfg(reset=False), optimizer="cg", n_iterations=2)

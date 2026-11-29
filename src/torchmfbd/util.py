@@ -98,10 +98,15 @@ def anneal_reset(opt, policy, memory, collapse=1e-3):
     What the solvers do with the optimizer's memory when the annealing changes the number of active modes
     (optimization.reset_on_anneal). Returns True if the memory was cleared (reset_optimizer).
 
-    policy False: keep it. True: clear it. 'collapse': clear LBFGS's memory only if its step scale fell below
-    `collapse` times its value at the previous change; otherwise keep it, so that a fit whose memory is sound runs as
-    with False. `memory` is a dict the caller keeps for one optimizer (empty at its creation). Optimizers other than
-    LBFGS have no step scale and are left alone by 'collapse'.
+    LBFGS: policy False keeps its memory, True clears it, 'collapse' clears it only if its step scale fell below
+    `collapse` times its value at the previous change, so that a fit whose memory is sound runs as with False.
+    `memory` is a dict the caller keeps for one optimizer (empty at its creation).
+    Adam and AdamW (torch's AdamW is an Adam): never cleared, whatever the policy. The moments of the modes switched on
+    are zero anyway and their first steps are 0.5-0.8 of the learning rate; clearing the moments of the fitted modes
+    kicks each of them by a full learning rate and raised the final loss in 25 of 25 benchmark scenes and 16 of 16 real
+    tiles (night 12, item A).
+    Other optimizers (the conjugate gradients of ncg_optimizer): restarted (cleared) unless the policy is False;
+    not measured.
 
     The pair LBFGS forms across a change mixes a step in the old modes with the gradient of the new ones; its step
     scale can then drop by 1e5 (2 -> 5 modes, 8 of 141 fits measured on real and synthetic bursts, 2026-11-28), and
@@ -109,9 +114,9 @@ def anneal_reset(opt, policy, memory, collapse=1e-3):
     move until it recovers, or never (a stalled fit). Healthy fits changed their step scale by less than x32 between
     outer iterations in the same measurement.
     """
-    if not policy:
+    if not policy or isinstance(opt, torch.optim.Adam):
         return False
-    if policy == 'collapse':
+    if policy == 'collapse' and isinstance(opt, torch.optim.LBFGS):
         h = lbfgs_step_scale(opt)
         previous = memory.get('step_scale')
         if h is not None and previous is not None and h < collapse * previous:
