@@ -539,12 +539,12 @@ class DeconvolutionSV(Deconvolution):
                 # tiptilt_infer/modes_infer don't change across frame batches within a step.
                 if self.ngrid_modes != self.npix:
                     tmp = rearrange(tiptilt_infer, 'b nf d nx ny -> (b nf) d nx ny')
-                    tiptilt_hr = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                    tiptilt_hr = util.upsample_bilinear(tmp, (self.npix, self.npix))
                     tiptilt_hr = rearrange(tiptilt_hr, '(b nf) d nx ny -> b nf d nx ny', b=n_seq)
                     del tmp
 
                     tmp = rearrange(modes_infer, 'b nf nm nx ny -> (b nf) nm nx ny')
-                    modes_hr = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                    modes_hr = util.upsample_bilinear(tmp, (self.npix, self.npix))
                     modes_hr = rearrange(modes_hr, '(b nf) nm nx ny -> b nf nm nx ny', b=n_seq)
                     del tmp
                 else:
@@ -642,13 +642,13 @@ class DeconvolutionSV(Deconvolution):
             # Final interpolation of the tiptilt and modes to the appropriate sizes
             if (self.ngrid_modes != self.npix):                
                 tmp = rearrange(tiptilt_infer, 'b nf d nx ny -> (b nf) d nx ny')
-                tiptilt = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                tiptilt = util.upsample_bilinear(tmp, (self.npix, self.npix))
                 tiptilt = rearrange(tiptilt, '(b nf) d nx ny -> b nf d nx ny', b=n_seq)
 
                 del tmp
 
                 tmp = rearrange(modes_infer, 'b nf nm nx ny -> (b nf) nm nx ny')
-                modes = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                modes = util.upsample_bilinear(tmp, (self.npix, self.npix))
                 modes = rearrange(modes, '(b nf) nm nx ny -> b nf nm nx ny', b=n_seq)
 
                 del tmp
