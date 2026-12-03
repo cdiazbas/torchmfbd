@@ -5,7 +5,7 @@ import torchmfbd.util as util
 import torch
 import torch.nn.functional as F
 from torchmfbd.deconvolution import Deconvolution
-from torchmfbd.warp import warp
+from torchmfbd.warp import warp_by_shifts
 from tqdm import tqdm
 from einops import rearrange
 from collections import OrderedDict
@@ -230,7 +230,7 @@ class DeconvolutionSV(Deconvolution):
             tmp_obj = obj_filtered[:, None, None, :, :].expand(ns, nf, 1, self.npix, self.npix)
             tmp_obj = rearrange(tmp_obj, 'b nf no nx ny -> (b nf) no nx ny')
             tmp_tt = rearrange(tiptilt, 'b nf d nx ny -> (b nf) d nx ny')
-            obj_tt = warp(tmp_obj, tmp_tt)
+            obj_tt = warp_by_shifts(tmp_obj, tmp_tt)
             obj_tt = rearrange(obj_tt, '(b nf) no nx ny -> b no nf nx ny', b=ns)
 
             del tmp_obj, tmp_tt
