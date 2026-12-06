@@ -266,6 +266,17 @@ the library's configuration and LBFGS 10 (November 2026).
   method from the raw frames does about twice as well as either. On the real CRISP sequence the very bad step 16 comes
   within 0.115 of the full method (0.548 before) with the deconvolution, in 38 s.
 
+* **Anchors for the bad steps of a real series** (``torchmfbd.series``, ``Deconvolution.add_anchor``). A burst taken
+  in bad seeing does not fix the amplitude of its PSFs: a soft object through mild PSFs explains the frames as well as
+  a sharp one through strong PSFs. Each step gets an anchor, the flow blend of the nearest good steps (usual contrast
+  above the median) moved to its time, which enters the fit as one more frame seen through the diffraction PSF with
+  the weight of 30 frames, only where it is at least as sharp as the step's own restoration (g >= 0.88). On the
+  CHROMIS 2026-05-09 wide band (25 tiles of 512 px, 50 steps, 55 of 165 frames, with the time term) the bad steps went
+  from contrast 0.194 to 0.219 over the field and the good ones from 0.225 to 0.231; on a sunspot tile the worst step
+  from 0.137 (usual fit) and 0.195 (time term alone) to 0.203. The flow must come from the good steps: the anchor of
+  one good step warped onto the bad step's own soft restoration (10 px rms of flow) tore the granulation and was worse
+  than no anchor. ``examples/spot_8542_anchor`` runs the whole chain.
+
 
 Judging a result without a truth
 --------------------------------

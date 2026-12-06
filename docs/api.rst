@@ -17,6 +17,14 @@ Time windows
    :undoc-members:
    :show-inheritance:
 
+Series with anchors
+-------------------
+
+.. automodule:: torchmfbd.series
+   :members:
+
+.. automethod:: torchmfbd.Deconvolution.add_anchor
+
 Repairing a restored series
 ---------------------------
 
