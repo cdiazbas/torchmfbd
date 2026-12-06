@@ -245,6 +245,8 @@ class Deconvolution(object):
         self.sigma = []
         self.fixed_pattern = []
         self.diversity = []
+        self.anchors = {}
+        self._anchor_batch = None
 
         self.external_regularizations = []
 
@@ -2198,6 +2200,9 @@ class Deconvolution(object):
         torch.Tensor: The computed object in Fourier space.
         """
 
+        # The anchor of each object, if any, as one more frame (add_anchor)
+        frames_ft, otf, sigma = self._anchor_frames(frames_ft, otf, sigma)
+
         out_ft = [None] * self.n_o
         out_filter_ft = [None] * self.n_o
         out_filter = [None] * self.n_o
@@ -2604,6 +2609,84 @@ class Deconvolution(object):
             else:
                 self.XY = XY
 
+    def add_anchor(self, anchor, weight=1.0, id_object=0):
+        """
+        Add an anchor: an image of the object that enters the fit as one more frame, seen through the diffraction PSF.
+
+        A burst taken in bad seeing does not fix the amplitude of its PSFs: a soft object through mild PSFs explains the
+        frames as well as a sharp object through strong ones. An anchor, an estimate of the object at the time of the
+        burst (for a time series, the flow blend of the nearest good steps, see torchmfbd.blend_anchors), adds the frame
+        D_a = O S_d, with S_d the diffraction OTF, to the joint loss of every evaluation of the fit, with the frames' mean
+        noise. Its weight M counts it as M frames: the anchor's spectrum and its OTF are multiplied by sqrt(M). The
+        object of the result is computed from the frames alone; the anchor acts through the PSFs it selects.
+
+        A sequence with weight 0 still carries the frame, with OTF 0 and data 0 except its k = 0 term, set to the mean
+        k = 0 term of its frames (the s_u prior sees the same mean): it adds nothing to the object or the gradient of the
+        static loss, except through its noise, the frames' mean sigma, which moves the mean sigma^2 of the sequence when
+        the frames' noises differ (0.7 % in the gradient on the bursts of tests/test_anchor.py). In the time path it counts in the number of frames of the time weight and in the SNR rule: on
+        tile 1_1 of the CHROMIS 2026-05-09 series, steps 40-49 without any anchor and with every weight 0 differed by
+        at most 0.004 in contrast (2026-12-06).
+
+        Measured on that series (2026-12-05, 25 tiles of 512 px, 50 steps, 55 frames): the blend anchor with M = 30
+        where it passes the gate (torchmfbd.anchor_weights) raised the contrast of the worst steps of a sunspot tile
+        from 0.137 to 0.203 (step 44) and softened the good steps slightly (median -0.013 in contrast over the field).
+        An anchor warped onto the step's own soft fit (an optical flow of 10 px) made the bad steps worse than no anchor.
+
+        Parameters
+        ----------
+        anchor : torch.Tensor or np.ndarray
+            (n_sequences, nx, ny), or (n_sequences, n_t, nx, ny) for a time series, in the layout and normalisation of
+            the frames given to add_frames (patches of an image divided by its mean, like the frames).
+        weight : float or array-like
+            Weight in equivalent frames: a scalar, or one per sequence ((n_sequences,) or (n_sequences, n_t)).
+        id_object : int
+            The object whose frames the anchor joins.
+        """
+        if len(self.frames) == 0:
+            raise ValueError("add_anchor needs the frames first: call add_frames before add_anchor")
+        anchor = torch.as_tensor(np.asarray(anchor), dtype=torch.float32)
+        n_seq_t = self.frames[0].shape[0]
+        if anchor.ndim == 4:
+            if not self.time_present or anchor.shape[1] != self.n_t:
+                raise ValueError(f"anchor of shape {tuple(anchor.shape)}: (n_sequences, n_t, nx, ny) needs frames with time and n_t = {self.n_t}")
+            anchor = rearrange(anchor, 's t h w -> (s t) h w')
+        if anchor.ndim != 3 or anchor.shape[0] != n_seq_t or tuple(anchor.shape[-2:]) != tuple(self.frames[0].shape[-2:]):
+            raise ValueError(f"anchor of shape {tuple(anchor.shape)}: expected ({n_seq_t}, {self.frames[0].shape[-2]}, {self.frames[0].shape[-1]}) as the frames")
+        if not bool(torch.isfinite(anchor).all()):
+            raise ValueError("anchor not finite")
+        w = torch.tensor(np.array(weight, dtype=np.float64))
+        if w.ndim == 0:
+            w = w.expand(n_seq_t).clone()
+        elif w.ndim == 2:
+            w = w.reshape(-1)
+        if w.shape != (n_seq_t,) or bool((w < 0).any()) or not bool(torch.isfinite(w).all()):
+            raise ValueError(f"anchor weight: a scalar or {n_seq_t} values >= 0 (one per sequence), got shape {tuple(w.shape)}")
+        self.anchors[id_object] = (anchor, w)
+        self.logger.info(f"Anchor for object {id_object}: weight {float(w.min()):g}-{float(w.max()):g} frames, {int((w == 0).sum())} of {n_seq_t} sequences without")
+
+    def _anchor_frames(self, frames_ft, otf, sigma):
+        """The frames, OTFs and noise of a batch with the anchor of each object appended as one more frame (add_anchor)."""
+        if self._anchor_batch is None:
+            return frames_ft, otf, sigma
+        frames_ft, otf, sigma = list(frames_ft), list(otf), list(sigma)
+        for i, (D, s) in self._anchor_batch.items():
+            pd = torch.fft.ifft2(self.psf_diffraction_ft[i]).real.to(otf[i].device)
+            pd = pd / pd.sum(dim=(-1, -2), keepdim=True)
+            Sd = torch.fft.fft2(pd, norm="ortho").to(otf[i].dtype).reshape(1, 1, *otf[i].shape[-2:]).expand(otf[i].shape[0], 1, *otf[i].shape[-2:])
+            D = D.to(frames_ft[i].device, frames_ft[i].dtype)
+            s = s.to(frames_ft[i].device, otf[i].real.dtype)
+            D = D * s[:, None, None]
+            Sd = Sd * s[:, None, None, None]
+            z = s == 0
+            if bool(z.any()):
+                # no anchor: data 0 but the k = 0 term = the frames' mean (the s_u prior unchanged), OTF 0
+                D = D.clone()
+                D[z, 0, 0] = frames_ft[i][z, :, 0, 0].mean(dim=1)
+            frames_ft[i] = torch.cat([frames_ft[i], D[:, None]], dim=1)
+            otf[i] = torch.cat([otf[i], Sd], dim=1)
+            sigma[i] = torch.cat([sigma[i], sigma[i].mean(dim=1, keepdim=True)], dim=1)
+        return frames_ft, otf, sigma
+
     def remove_frames(self):
         """
         Add frames to the deconvolution object.
@@ -2637,6 +2720,8 @@ class Deconvolution(object):
         self.sigma = []
         self.fixed_pattern = []
         self.diversity = []
+        self.anchors = {}
+        self._anchor_batch = None
 
 
     def combine_frames(self):
@@ -3252,6 +3337,19 @@ class Deconvolution(object):
         for i in range(self.n_o):
             self.frames_ft[i] = torch.fft.fft2(self.frames_apodized[i], norm=self.fft_norm)
 
+        # Spectra of the anchors (add_anchor), apodized as the frames; the weight as sqrt(M) on the spectrum and the OTF
+        self.anchor_ft = {}
+        if self.anchors:
+            if infer_object:
+                raise NotImplementedError("add_anchor works with the joint loss (infer_object=False)")
+            if self.follow_motion_on:
+                raise NotImplementedError("add_anchor does not follow the motion: set follow_motion to 0")
+            for i, (anchor, w) in self.anchors.items():
+                if i >= self.n_o:
+                    raise ValueError(f"anchor for object {i}, but the frames have {self.n_o} objects")
+                ap, _ = util.apodize(anchor[:, None], self.window, gradient=self.remove_gradient_apodization)
+                self.anchor_ft[i] = (torch.fft.fft2(ap[:, 0], norm=self.fft_norm).cpu(), torch.sqrt(w))
+
         # Define all basis
         self._define_basis()
 
@@ -3426,6 +3524,9 @@ class Deconvolution(object):
                 diversity_seq.append(self.diversity[i][seq, ...].to(self.device))
 
             n_seq = len(seq)
+
+            # Anchors of the sequences of this batch, appended to the frames in compute_loss
+            self._anchor_batch = {i: (D[seq], s[seq]) for i, (D, s) in self.anchor_ft.items()} if self.anchor_ft else None
 
             # Quantities of the time path that depend only on the frames of this batch (compute_object)
             self._time_constants = {}
@@ -3769,7 +3870,7 @@ class Deconvolution(object):
                         # Half spectrum for the joint wiener loss (compute_loss_half); the object for the progress bar
                         # or an object regularization needs the full OTFs
                         use_half = (self.half_spectrum and self.loss_filter == 'wiener' and self.loss_type == 'joint'
-                                    and self.use_jitter == 'none' and not infer_object
+                                    and self.use_jitter == 'none' and not infer_object and self._anchor_batch is None
                                     and not (self.show_object_info or len(self.index_regularization['object']) > 0))
                         # half is passed only when used, so that subclasses and wrappers of compute_psfs keep working
                         psf, otf = self.compute_psfs(modes_centered[..., 0:n_active], diversity_seq,
@@ -4161,7 +4262,8 @@ class Deconvolution(object):
                         self.pars_s0[i] = torch.cat(tmp, dim=0)
                     else:
                         self.pars_s0[i] = None
-                    
+
+        self._anchor_batch = None
         return 
     
     
