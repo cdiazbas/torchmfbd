@@ -1,0 +1,119 @@
+"""Do the pieces of torchmfbd.series do what they say on images where the answer is known?
+
+The same functions reproduce, bit for bit, the anchors, gate and weights of the anchored series restored on 2026-12-05
+(checked on the CHROMIS data, which this suite does not have). Here: a dead cluster is filled and nothing
+else moves; the sharpest frames are chosen; the anchor of a step between two good steps of a moving pattern sits where
+the pattern was at that time; the gate is 1 for an anchor equal to the step and above 1 for a sharper one."""
+import copy
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import yaml
+from scipy.ndimage import gaussian_filter, shift as nshift
+import torchmfbd
+from torchmfbd import series
+
+HERE = Path(__file__).parent
+
+
+def _scene(n=96, seed=0):
+    g = np.random.default_rng(seed)
+    return 1.0 + 0.2 * gaussian_filter(g.standard_normal((n, n)), 3, mode="wrap") / 0.05
+
+
+def test_fill_dead_pixels():
+    x = np.stack([_scene(seed=s) for s in range(4)]).astype(np.float32)
+    x[:, 40:46, 50:55] = 0.0                      # a cluster dead in every frame
+    x[1, 10, 10] = 0.0                            # zero in one frame only: data, left alone
+    y, mask, n = series.fill_dead_pixels(x)
+    assert n == 1
+    assert mask[40:46, 50:55].all() and not mask[10, 10]
+    assert np.all(y[:, ~mask] == x[:, ~mask])
+    assert np.all(np.abs(y[:, 40:46, 50:55] - 1.0) < 0.5)
+    clean = np.stack([_scene(seed=s) for s in range(2)]).astype(np.float32)
+    assert series.fill_dead_pixels(clean)[2] == 0
+
+
+def test_select_frames():
+    sharp = _scene(seed=1)
+    frames = np.stack([gaussian_filter(sharp, s) for s in (3.0, 0.5, 2.0, 1.0)])
+    sel_frames, sel = series.select_frames(frames, 2)
+    assert list(sel) == [1, 3]
+    assert np.array_equal(sel_frames, frames[[1, 3]])
+
+
+def test_good_steps():
+    sharp = _scene(seed=2)
+    images = np.stack([gaussian_filter(sharp, s) for s in (0.5, 3.0, 0.7, 4.0, 1.0)])
+    good, con = series.good_steps(images)
+    assert good == [0, 2]
+    assert con[0] > con[2] > con[4] > con[1] > con[3]
+
+
+def test_blend_follows_the_motion():
+    # A pattern moving 1 px per step along x: the good steps 0 and 4 make the anchor of step 2, which must sit where
+    # the pattern is at step 2, closer to it than either source; steps after the last good one take it unmoved
+    base = _scene(n=128, seed=3)
+    images = np.stack([nshift(base, (0, t), mode="wrap", order=3) for t in range(6)])
+    crop = (slice(16, 112), slice(16, 112))
+    anchors, info = series.blend_anchors(images, [0, 4], crop=crop)
+    assert anchors.shape == (6, 96, 96) and anchors.dtype == np.float32
+    truth = images[2][crop] / images[2][crop].mean()
+    err = lambda a: float(np.sqrt(np.mean((a - truth) ** 2)))
+    src = [images[s][crop] / images[s][crop].mean() for s in (0, 4)]
+    assert err(anchors[2]) < 0.35 * min(err(s) for s in src)
+    assert (info["src_b"][2], info["src_a"][2], info["one_sided"][2]) == (0, 4, False)
+    assert info["one_sided"][5] and info["src_b"][5] == 4 and info["src_a"][5] == -1
+    np.testing.assert_allclose(anchors[5], (images[4][crop] / images[4][crop].mean()).astype(np.float32))
+    with pytest.raises(ValueError, match="good step"):
+        series.blend_anchors(images, [])
+
+
+def test_gate_and_weights():
+    sharp = _scene(n=300, seed=4)
+    soft = gaussian_filter(sharp, 2.0)
+    cutoff = 0.25
+    g = series.anchor_gate(np.stack([soft, sharp]), np.stack([soft, soft]), cutoff)
+    assert g[0] == pytest.approx(1.0)
+    assert g[1] > 1.1                              # 1.24 for this blur (2026-12-06)
+    np.testing.assert_array_equal(series.anchor_weights([0.5, 0.88, 1.2]), [0.0, 30.0, 30.0])
+    np.testing.assert_array_equal(series.anchor_weights([0.5, 1.2], threshold=1.0, weight=12.0), [0.0, 12.0])
+
+
+def test_cutoff_frequency():
+    cfg = dict(object1=dict(wavelength=3950.0), telescope=dict(diameter=97.0), images=dict(pix_size=0.035416))
+    assert series.cutoff_frequency(cfg) == pytest.approx(0.035416 / (3950e-10 / 0.97 * 206265.0), rel=1e-12)
+
+
+def test_restore_series_runs_the_windows_with_anchors(monkeypatch):
+    # A tiny series through restore_series: every window is fitted once, with the anchor of each of its steps, and the
+    # objects are put together from the window of each step
+    with open(HERE / "joint.yaml") as f:
+        cfg = yaml.safe_load(f)
+    cfg["optimization"]["gpu"] = -1
+    cfg["optimization"]["filter_loss"] = "wiener_time"
+    cfg["regularization"] = {"time": {"lambda": 5e-4}}
+    cfg.pop("object2", None)
+    T, N, patch = 4, 48, 32
+    rng = np.random.default_rng(5)
+    frames = (1.0 + 0.05 * rng.standard_normal((T, 3, N, N))).astype(np.float32)
+    anchors = np.ones((T, N - 12, N - 12), np.float32)
+    seen = []
+    add = torchmfbd.Deconvolution.add_anchor
+
+    def spy(self, anchor, weight=1.0, id_object=0):
+        seen.append((tuple(anchor.shape), np.array(weight).copy()))
+        return add(self, anchor, weight=weight, id_object=id_object)
+
+    monkeypatch.setattr(torchmfbd.Deconvolution, "add_anchor", spy)
+    plan = [(0, 2), (0, 2), (2, 2), (2, 2)]
+    out = series.restore_series(frames, cfg, anchors, [30.0, 0.0, 30.0, 30.0], plan=plan, patch=patch, stride=16,
+                                simultaneous_sequences=100, n_iterations=1)
+    assert len(seen) == 2
+    assert seen[0][0][1] == 2 and np.array_equal(seen[0][1][0], [30.0, 0.0])
+    assert out["objects"][0].shape == (T, N - 12, N - 12)
+    assert np.isfinite(out["objects"][0]).all()
+    with pytest.raises(ValueError, match="anchors of shape"):
+        series.restore_series(frames, cfg, anchors[:, :10], np.ones(T), plan=plan, patch=patch, stride=16)
