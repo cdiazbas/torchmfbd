@@ -12,12 +12,25 @@ The wide-band and narrow-band objects are fitted together, so the narrow band ge
 Writes reconstruction_anchor.h5 (objects of both runs and the usual fit, anchors, weights) and anchor_contrast.png.
 Needs sequence_8542_npix256_aligned.h5 in this folder, as spot_8542_time.
 
+Several GPUs, on one or several machines: with WORKDIR set to a folder every machine sees, the windows of both series
+are shared through torchmfbd.SharedFolderMap. Start the script once per GPU, on any machine,
+
+    WORKDIR=/shared/anchor_8542 CUDA_VISIBLE_DEVICES=2 python spot_8542_anchor.py
+    WORKDIR=/shared/anchor_8542 CUDA_VISIBLE_DEVICES=3 python spot_8542_anchor.py
+
+each process takes the windows nobody has taken and every one writes the same result (to a name of its own, so they do
+not overwrite each other's file). The usual fit, which the anchors need, is shared in the same way, one step per fit.
+Starting the script again resumes: what is in WORKDIR is not computed again. All GPUs of one type: the same window
+differs by a few per cent between a T4 and a V100S.
+
 On a T4 (2026-12-06): the usual fit of the 49 steps 185 s, each series 16 windows in 380 s. 24 good steps; anchor weight 30
 on all but steps 13 and 19. Mean wide-band contrast 0.124 (usual fit), 0.121 (time term), 0.137 (time term + anchors);
 the very bad step 16 0.097, 0.113 and 0.131; narrow band 0.236, 0.233 and 0.244. There is no truth here: a higher
 contrast does not tell sharpness from amplified noise, look at the maps of anchor_contrast.png.
 """
 import copy
+import os
+import socket
 import time
 
 import h5py
@@ -30,12 +43,12 @@ import yaml
 import torchmfbd
 
 
-def usual_fit(frames, static, patch=128, stride=64, n_iterations=10, sigma=0.015):
+def usual_fit(frames, static, patch=128, stride=64, n_iterations=10, sigma=0.015, map=map):
     """Each step on its own: the objects (n_obj, T, m, m) of fits without anchor and without time."""
     P4 = torchmfbd.Patchify4D()
     T, n_obj = frames.shape[:2]
-    out = []
-    for t in range(T):
+
+    def fit(t):
         d = torchmfbd.Deconvolution(copy.deepcopy(static))
         torch.manual_seed(0)
         for i in range(n_obj):
@@ -43,7 +56,9 @@ def usual_fit(frames, static, patch=128, stride=64, n_iterations=10, sigma=0.015
                          id_object=i, id_diversity=0, diversity=0.0, sigma=sigma)
         d.set_neighbours(P4.neighbours())
         d.deconvolve(infer_object=False, optimizer='lbfgs', simultaneous_sequences=P4.n_patches, n_iterations=n_iterations)
-        out.append([np.squeeze(P4.unpatchify(d.obj[i].cpu()[:, None], apodization=6, weight_type='cosine', weight_params=30).numpy()) for i in range(n_obj)])
+        return [np.squeeze(P4.unpatchify(d.obj[i].cpu()[:, None], apodization=6, weight_type='cosine', weight_params=30).numpy()) for i in range(n_obj)]
+
+    out = list(map(fit, range(T)))
     return np.stack([[o[i] for o in out] for i in range(n_obj)])
 
 
@@ -61,9 +76,13 @@ if __name__ == '__main__':
     static['optimization']['filter_loss'] = 'wiener'
     static['regularization'].pop('time')
 
+    # One folder per series when the fits are shared among GPUs and machines
+    workdir = os.environ.get('WORKDIR')
+    shared = (lambda name: torchmfbd.SharedFolderMap(os.path.join(workdir, name))) if workdir else (lambda name: map)
+
     # 1. The usual fit of every step
     t0 = time.time()
-    usual = usual_fit(frames, static)                                       # (2, T, 244, 244)
+    usual = usual_fit(frames, static, map=shared('usual'))                  # (2, T, 244, 244)
     print(f'usual fit of {T} steps: {time.time() - t0:.0f} s')
 
     # 2. Anchors of the wide band: the flow blend of the nearest good steps, never measured against the step itself;
@@ -80,11 +99,13 @@ if __name__ == '__main__':
     runs = {}
     for name, w in (('anchor', weights), ('time', np.zeros(T))):
         t0 = time.time()
-        res = torchmfbd.restore_series([frames[:, 0], frames[:, 1]], config, anchors, w, simultaneous_sequences=45, sigma=0.015)
+        res = torchmfbd.restore_series([frames[:, 0], frames[:, 1]], config, anchors, w, simultaneous_sequences=45, sigma=0.015,
+                                       map=shared(name))
         runs[name] = np.stack(res['objects'])                              # (2, T, 244, 244)
         print(f'{name}: {len(set(res["plan"]))} windows, {time.time() - t0:.0f} s')
 
-    with h5py.File('reconstruction_anchor.h5', 'w') as f:
+    out = 'reconstruction_anchor.h5' if not workdir else f'reconstruction_anchor_{socket.gethostname()}_{os.getpid()}.h5'
+    with h5py.File(out, 'w') as f:
         for name, obj in (('usual', usual), *runs.items()):
             for i in range(2):
                 f.create_dataset(f'{name}_obj_{i}', data=obj[i])
@@ -111,4 +132,4 @@ if __name__ == '__main__':
         ax[1, j].imshow(img / img.mean(), cmap='gray', vmin=lo / runs['anchor'][0, worst].mean(), vmax=hi / runs['anchor'][0, worst].mean())
         ax[1, j].set_title(f'step {worst}, {name}: {con(img):.3f}', fontsize=8)
         ax[1, j].set_xticks([]); ax[1, j].set_yticks([])
-    fig.savefig('anchor_contrast.png', dpi=150)
+    fig.savefig('anchor_contrast.png' if not workdir else f'anchor_contrast_{socket.gethostname()}_{os.getpid()}.png', dpi=150)
