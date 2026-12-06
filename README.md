@@ -15,6 +15,9 @@ defining a spatially variant PSF.
 - Easy-to-use regularization. The current version supports smooth solutions, and solutions based on the $\ell_1$ penalization of the isotropic
 undecimated wavelet transform of the object. Regularizations are easily extendable.
 - Phase diversity.
+- Time series: a time term between consecutive steps, windows planned from the SNR of each step, and anchors that hold
+the bad steps of a series to the good ones (``torchmfbd.series``).
+- Several GPUs on several machines at once, through a folder they all see (``torchmfbd.SharedFolderMap``).
 
 ## Installation
 

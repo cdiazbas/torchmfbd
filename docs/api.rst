@@ -25,6 +25,12 @@ Series with anchors
 
 .. automethod:: torchmfbd.Deconvolution.add_anchor
 
+Several GPUs and machines
+-------------------------
+
+.. autoclass:: torchmfbd.SharedFolderMap
+   :members:
+
 Repairing a restored series
 ---------------------------
 

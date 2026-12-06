@@ -11,6 +11,7 @@ User guide
    userguide/diversity
    userguide/config
    userguide/patches   
+   userguide/parallel
    userguide/destretch
    userguide/regularization
    userguide/lessons
