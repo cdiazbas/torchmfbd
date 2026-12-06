@@ -5,6 +5,7 @@ from .deconvolution_metapupil import *
 from .patchify4D import *
 from .time_windows import *
 from .series import *
+from .shared_map import *
 from .repair import *
 from .destretch import *
 from .noise import *

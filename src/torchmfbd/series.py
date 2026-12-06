@@ -238,7 +238,8 @@ def anchor_weights(g, threshold=0.88, weight=30.0):
 
 
 def restore_series(frames, config, anchors, weights, plan=None, patch=128, stride=64, unpatchify_apodization=6,
-                   simultaneous_sequences=100, n_iterations=10, optimizer="lbfgs", seed=0, sigma=None, window_done=None, windows=None):
+                   simultaneous_sequences=100, n_iterations=10, optimizer="lbfgs", seed=0, sigma=None, window_done=None, windows=None,
+                   map=map):
     """
     Restore a time series in windows of consecutive steps, with the time term and an anchor per step.
 
@@ -264,10 +265,14 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
     sigma : float, optional
         Noise of the frames, as add_frames (estimated from the frames by default).
     window_done : callable, optional
-        window_done(s0, nw, objects, deconvolution) after each window, e.g. to save it (objects: list per object of
-        (nw, m, m) arrays).
+        window_done(s0, nw, objects, deconvolution) after each window, in the process that fitted it, e.g. to save it
+        (objects: list per object of (nw, m, m) arrays).
     windows : list of (int, int), optional
         Fit only these windows of the plan (the others are skipped and missing from the result).
+    map : callable
+        map(fit, starts, lengths) that runs the fits of the windows, as in assemble_time_windows: the built-in map one
+        after another, or a SharedFolderMap to share them among the GPUs of several machines (each process that runs
+        the same call on the same folder takes the windows nobody has taken, and every one returns the whole series).
 
     Returns
     -------
@@ -315,8 +320,7 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
         Ww = anchors[t].astype(np.float64)
         DR.append(patches(np.pad(Ww / Ww.mean(), off, mode="reflect")[None].astype(np.float32)).float()[:, 0])
 
-    out = {}
-    for s0, nw in (windows if windows is not None else unique_windows(plan)):
+    def fit_window(s0, nw):
         d = torchmfbd.Deconvolution(json.loads(json.dumps(copy.deepcopy(config))))
         torch.manual_seed(seed)
         for i, x in enumerate(fr):
@@ -326,10 +330,13 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
         d.add_anchor(torch.stack([DR[s0 + k] for k in range(nw)], dim=1), weight=np.broadcast_to(weights[s0:s0 + nw], (DR[0].shape[0], nw)))
         d.deconvolve(infer_object=False, optimizer=optimizer, simultaneous_sequences=simultaneous_sequences, n_iterations=n_iterations)
         objs = [np.stack([unp(d.obj[i][:, k]) for k in range(nw)]) for i in range(len(fr))]
-        out[(s0, nw)] = objs
         if window_done is not None:
             window_done(s0, nw, objs, d)
         del d
+        return objs
+
+    todo = [(int(s0), int(nw)) for s0, nw in (windows if windows is not None else unique_windows(plan))]
+    out = dict(zip(todo, map(fit_window, [s0 for s0, _ in todo], [nw for _, nw in todo])))
 
     res = dict(plan=plan, snr=snr, windows=out)
     if all(p in out for p in plan):
