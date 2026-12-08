@@ -247,6 +247,8 @@ class Deconvolution(object):
         self.diversity = []
         self.anchors = {}
         self._anchor_batch = None
+        self.object_priors = {}
+        self._prior_batch = None
 
         self.external_regularizations = []
 
@@ -2167,6 +2169,15 @@ class Deconvolution(object):
                 
                 out_filter_ft[i] = out_ft[i] * self.mask_diffraction_th[i][None, :, :]
 
+            # An object prior (add_object_prior): the posterior, with the diffraction mask only
+            prior = None if (time_coupled or self._prior_batch is None) else self._prior_terms(i, otf[i], s2_term)
+            if prior is not None:
+                prior_mu, prior_C, prior_s2 = prior
+                k = s2_term / prior_s2
+                out_ft[i] = (k * Sconj_I + prior_mu * s2_term / prior_C) / (k * Sconj_S + s2_term / prior_C)
+                out_filter_ft[i] = out_ft[i] * self.mask_diffraction_th[i][None, :, :]
+                self._object_gain[i] = (k * Sconj_S / (k * Sconj_S + s2_term / prior_C)).real * self.mask_diffraction_th[i][None, :, :]
+
             out_filter[i] = torch.fft.ifft2(out_filter_ft[i]).real
             
             # Even though we are enforcing non-negativity, FFT+IFFT can introduce small 
@@ -2333,12 +2344,21 @@ class Deconvolution(object):
                 else:
                     s2_term = s2[:, None, None] if hasattr(s2, 'dim') and s2.dim() > 0 else s2
 
+                # An object prior (add_object_prior): the frames minus the prior mean, its variance for s_u, and the noise
+                # of the data with the error of the PSFs
+                prior = self._prior_terms(i, otf[i], s2_term) if self._prior_batch is not None else None
+                if prior is not None:
+                    prior_mu, s_u, s2_term = prior
+                    du = frames_ft[i] - otf[i] * prior_mu[:, None]
                 hu2 = s2_term + s_u * torch.sum(otf[i] * torch.conj(otf[i]), dim=1)
                 du2 = torch.sum(du * torch.conj(du), dim=1)
                 hu_du = torch.sum(du * torch.conj(otf[i]), dim=1)
                 hu_du2 = s_u * hu_du * torch.conj(hu_du)
                                 
                 loss_data = 0.5 * (du2 - hu_du2 / hu2) / s2_term
+                if prior is not None and self._prior_batch[i][4]["evidence"]:
+                    # the evidence of the frames under the prior, not only the profiled loss
+                    loss_data = loss_data + 0.5 * torch.log(hu2.real)
 
                 loss_data *= self.mask_diffraction_th[i][None, :, :]
                 
@@ -2766,6 +2786,107 @@ class Deconvolution(object):
         self.anchors[id_object] = (anchor, w, transfer)
         self.logger.info(f"Anchor for object {id_object}: weight {float(w.min()):g}-{float(w.max()):g} frames, {int((w == 0).sum())} of {n_seq_t} sequences without")
 
+    def add_object_prior(self, mean, variance, id_object=0, transfer=None, min_transfer=0.2, uninformed=None, psf_error=0.0,
+                         evidence=True, window_noise=False):
+        """
+        A Gaussian prior on the object of each sequence, O ~ CN(mean / F, variance / |F|^2), instead of the zero-mean
+        object prior of the joint loss (experimental; static path, joint loss, filter_loss wiener).
+
+        Made for a step of a time series between good steps (series.restore_gp): the mean is the flow blend of the good
+        neighbours, the variance how far a step is from such a blend (series.prior_variance). The PSFs are fitted with the
+        evidence of the frames under that prior (evidence=True: the joint loss with D - S mean and the variance in place of
+        s_u, plus log(s2 + C sum|S|^2), which penalises too strong PSFs), and the object of the result is the posterior
+        (sum S* D / s2 + mean / C) / (sum |S|^2 / s2 + 1 / C), with the diffraction mask only (no scharmer or garrote mask).
+
+        Measured on synthetic 16-step series with a truth (4 seeds, 4 steps at D/r0 12, 2026-12-08/09): with the mean
+        undone of its filter, the uninformed variance as a power law of the object's power where the mean carries no
+        information, the evidence and psf_error 1 at the steps flag_steps flags, the bad steps' object error fell from 0.245
+        (the series of examples/spot_8542_anchor) to 0.225 (-0.013 to -0.025 per seed) and the good steps' rose 0.002. At the
+        bad steps the fitted MTF was 1.3-1.9 times the true one without the prior; psf_error lets the posterior take the
+        mean there, and leaves those PSFs undetermined: do not use them for anything else.
+
+        Parameters
+        ----------
+        mean : torch.Tensor or np.ndarray
+            (n_sequences, nx, ny) the mean, in the layout and normalisation of the frames (as add_anchor).
+        variance : torch.Tensor or np.ndarray
+            (nx, ny) or (n_sequences, nx, ny) C(f) > 0 on the Fourier grid of the patches, in the units of the object: npix^2
+            times the power of the ortho transform of the windowed patch (series.prior_variance gives it per frequency).
+        id_object : int
+            The object the prior is on.
+        transfer : torch.Tensor or np.ndarray, optional
+            (n_sequences, nx, ny) the gain F of the restorations the mean is made of (series.blend_transfers): the prior
+            is then CN(mean / F, C / F^2) where F >= min_transfer, and CN(0, uninformed) elsewhere.
+        min_transfer : float
+            Gain below which the mean carries no information.
+        uninformed : torch.Tensor or np.ndarray, optional
+            (nx, ny) the variance where the mean carries no information (the object's own power); needed with transfer.
+        psf_error : float or array-like
+            r, a scalar or one per sequence: the relative error of the fitted PSFs (|dS|^2 = r |S|^2) taken as noise,
+            s2 + r sum|S|^2 (|mean|^2 + C). 1 at the bad steps of the series above, 0 at the good ones.
+        evidence : bool
+            Fit the PSFs with the evidence (True) or with the profiled joint loss (False).
+        window_noise : bool
+            Take the noise of a mode as sigma^2 mean(W^2), W the apodization window (True), or sigma^2 as the library does.
+        """
+        if len(self.frames) == 0:
+            raise ValueError("add_object_prior needs the frames first: call add_frames before add_object_prior")
+        if id_object in self.anchors:
+            raise ValueError(f"object {id_object} has an anchor: an object takes an anchor or a prior, not both")
+        n_seq = self.frames[0].shape[0]
+        mean = torch.as_tensor(np.asarray(mean), dtype=torch.float32)
+        if mean.ndim != 3 or mean.shape[0] != n_seq or tuple(mean.shape[-2:]) != tuple(self.frames[0].shape[-2:]):
+            raise ValueError(f"prior mean of shape {tuple(mean.shape)}: expected ({n_seq}, {self.frames[0].shape[-2]}, {self.frames[0].shape[-1]}) as the frames")
+        C = torch.as_tensor(np.asarray(variance), dtype=torch.float32)
+        if C.shape not in (mean.shape[1:], mean.shape) or not bool(torch.isfinite(C).all()) or bool((C <= 0).any()):
+            raise ValueError(f"prior variance of shape {tuple(C.shape)}: expected {tuple(mean.shape[1:])} or {tuple(mean.shape)}, finite and > 0")
+        F = None
+        if transfer is not None:
+            F = torch.as_tensor(np.asarray(transfer), dtype=torch.float32)
+            if F.shape != mean.shape or not bool(torch.isfinite(F).all()) or bool((F < 0).any()):
+                raise ValueError(f"prior transfer of shape {tuple(F.shape)}: expected {tuple(mean.shape)}, finite and >= 0")
+            if uninformed is None:
+                raise ValueError("a prior with a transfer needs `uninformed`, the variance where the mean carries no information")
+        U = None
+        if uninformed is not None:
+            U = torch.as_tensor(np.asarray(uninformed), dtype=torch.float32)
+            if U.shape != mean.shape[1:] or not bool(torch.isfinite(U).all()) or bool((U <= 0).any()):
+                raise ValueError(f"uninformed variance of shape {tuple(U.shape)}: expected {tuple(mean.shape[1:])}, finite and > 0")
+        r = torch.as_tensor(np.array(psf_error, dtype=np.float64)).float()
+        r = r.expand(n_seq).clone() if r.ndim == 0 else r
+        if r.shape != (n_seq,) or bool((r < 0).any()) or not bool(torch.isfinite(r).all()):
+            raise ValueError(f"psf_error: a scalar or {n_seq} values >= 0")
+        if not min_transfer > 0:
+            raise ValueError(f"min_transfer must be > 0, got {min_transfer}")
+        self.object_priors[id_object] = dict(mean=mean, C=C, F=F, U=U, r=r, min_transfer=float(min_transfer),
+                                             evidence=bool(evidence), window_noise=bool(window_noise))
+        self.logger.info(f"Object prior for object {id_object}: psf_error {float(r.min()):g}-{float(r.max()):g}, evidence {bool(evidence)}, "
+                         f"window noise {bool(window_noise)}, transfer {transfer is not None}")
+
+    def _prior_terms(self, i, otf_i, s2_term):
+        """The prior of object i in this batch (add_object_prior): mean, variance and the noise variance of the data, or None."""
+        if self._prior_batch is None or i not in self._prior_batch:
+            return None
+        M, C, F, r, p = self._prior_batch[i]
+        dev, rdt = otf_i.device, otf_i.real.dtype
+        mu = (M.to(dev) * self.npix).to(otf_i.dtype)
+        C = C.to(dev, rdt)
+        C = C if C.dim() == 3 else C[None].expand(mu.shape[0], -1, -1)
+        if F is not None:
+            F = F.to(dev, rdt)
+            ok = F >= p["min_transfer"]
+            Fc = torch.clamp(F, min=p["min_transfer"])
+            mu = torch.where(ok, mu / Fc, torch.zeros_like(mu))
+            C = torch.where(ok, C / Fc**2, p["U"].to(dev, rdt)[None].expand_as(C))
+        su = self.s_u[i] * self.frames_prior_scale(i)
+        C = torch.clamp(C, max=float(su))
+        s2e = s2_term * (float(torch.mean(self.window**2)) if p["window_noise"] else 1.0)
+        r = r.to(dev, rdt)
+        if bool((r > 0).any()):
+            SS = torch.sum((otf_i * torch.conj(otf_i)).real, dim=1).detach()
+            s2e = s2e + r[:, None, None] * SS * ((mu * torch.conj(mu)).real + C)
+        return mu, C, s2e
+
     def _anchor_frames(self, frames_ft, otf, sigma):
         """The frames, OTFs and noise of a batch with the anchor of each object appended as one more frame (add_anchor)."""
         if self._anchor_batch is None:
@@ -2827,6 +2948,8 @@ class Deconvolution(object):
         self.diversity = []
         self.anchors = {}
         self._anchor_batch = None
+        self.object_priors = {}
+        self._prior_batch = None
 
 
     def combine_frames(self):
@@ -3455,6 +3578,19 @@ class Deconvolution(object):
                 ap, _ = util.apodize(anchor[:, None], self.window, gradient=self.remove_gradient_apodization)
                 self.anchor_ft[i] = (torch.fft.fft2(ap[:, 0], norm=self.fft_norm).cpu(), torch.sqrt(w), transfer)
 
+        # Spectra of the object priors (add_object_prior), apodized as the frames
+        self.prior_ft = {}
+        if self.object_priors:
+            if infer_object or self.loss_type != 'joint' or self.loss_filter != 'wiener':
+                raise NotImplementedError("add_object_prior works with the joint loss, filter_loss wiener and infer_object=False")
+            if self.follow_motion_on:
+                raise NotImplementedError("add_object_prior does not follow the motion: set follow_motion to 0")
+            for i, p in self.object_priors.items():
+                if i >= self.n_o:
+                    raise ValueError(f"object prior for object {i}, but the frames have {self.n_o} objects")
+                ap, _ = util.apodize(p["mean"][:, None], self.window, gradient=self.remove_gradient_apodization)
+                self.prior_ft[i] = (torch.fft.fft2(ap[:, 0], norm=self.fft_norm).cpu(), p)
+
         # Define all basis
         self._define_basis()
 
@@ -3633,6 +3769,9 @@ class Deconvolution(object):
 
             # Anchors of the sequences of this batch, appended to the frames in compute_loss
             self._anchor_batch = {i: (D[seq], s[seq], None if F is None else F[seq]) for i, (D, s, F) in self.anchor_ft.items()} if self.anchor_ft else None
+            # Object priors of the sequences of this batch (add_object_prior)
+            self._prior_batch = {i: (M[seq], p["C"][seq] if p["C"].dim() == 3 else p["C"], None if p["F"] is None else p["F"][seq], p["r"][seq], p)
+                                 for i, (M, p) in self.prior_ft.items()} if getattr(self, 'prior_ft', None) else None
 
             # Quantities of the time path that depend only on the frames of this batch (compute_object)
             self._time_constants = {}
@@ -3977,6 +4116,7 @@ class Deconvolution(object):
                         # or an object regularization needs the full OTFs
                         use_half = (self.half_spectrum and self.loss_filter == 'wiener' and self.loss_type == 'joint'
                                     and self.use_jitter == 'none' and not infer_object and self._anchor_batch is None
+                                    and self._prior_batch is None
                                     and not (self.show_object_info or len(self.index_regularization['object']) > 0))
                         # half is passed only when used, so that subclasses and wrappers of compute_psfs keep working
                         psf, otf = self.compute_psfs(modes_centered[..., 0:n_active], diversity_seq,
@@ -4382,6 +4522,7 @@ class Deconvolution(object):
                         self.pars_s0[i] = None
 
         self._anchor_batch = None
+        self._prior_batch = None
         return 
     
     

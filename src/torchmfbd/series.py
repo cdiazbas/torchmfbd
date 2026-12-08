@@ -36,7 +36,7 @@ from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, label
 
 __all__ = ['change_spectrum', 'fill_dead_pixels', 'select_frames', 'good_steps', 'blend_anchors', 'anchor_gate', 'anchor_weights', 'drop_far_anchors',
            'cutoff_frequency', 'restore_series', 'departure', 'flag_steps', 'band_mix', 'hybrid', 'BAND_MIX',
-           'NoiseWhitening', 'narrowband_object', 'blend_transfers']
+           'NoiseWhitening', 'narrowband_object', 'blend_transfers', 'prior_variance', 'prior_variance_at', 'restore_gp']
 
 
 def fill_dead_pixels(frames, dilate=2, sigma=6.0, margin=24, zero=1e-6):
@@ -874,3 +874,185 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
     if all(p in out for p in plan):
         res["objects"] = [np.stack([out[plan[t]][i][t - plan[t][0]] for t in range(n_t)]) for i in range(len(fr))]
     return res
+
+
+def prior_variance(images, good, config, max_gap=10, step=58, law_band=(0.05, 0.4), bin_width=0.025):
+    """
+    How far a step is from the flow blend of two good neighbours, per frequency and gap: the variance of the prior of
+    restore_gp (Deconvolution.add_object_prior).
+
+    For every good step t and every pair of other good steps b < t < a with a - b <= max_gap, the power of
+    (image_t - blend of b and a at t) in the patches of the fit (n_pixel of the configuration, the library's window,
+    every `step` px), averaged per gap and per radial bin; the variance at a gap not measured is a line in the gap fitted
+    to those measured (weighted by their number of pairs). Measured on the restorations themselves: it carries their own
+    error, so it is a little wider than the Sun's (on synthetic series an exact variance did no better, 2026-12-08).
+    The object's own power, a power law fitted in law_band of the cutoff, is the variance where the blend carries no
+    information: the restorations have almost none beyond ~0.5 (1-2 % of the law at 0.5 on synthetic 8542 series).
+
+    Parameters
+    ----------
+    images : array-like
+        (n_t, ny, nx) restorations of the series (e.g. the series of restore_series), the mean's source.
+    good : sequence of int
+        The good steps.
+    config : dict
+        Configuration of the fit (images.n_pixel, images.apodization_border, the cutoff).
+    max_gap : int
+        Largest gap a - b measured.
+    step : int
+        Step between the patches.
+    law_band : tuple of float
+        Band of the power-law fit of the object's power, in units of the cutoff.
+    bin_width : float
+        Width of the radial bins, in units of the cutoff.
+
+    Returns
+    -------
+    dict
+        rho (bin centres, cutoff units), gaps (measured), table (n_gaps, n_bins), coef (2, n_bins: the line in the gap),
+        power (the object's power per bin), law (the power law per bin), slope; all in object units (npix^2 times the
+        ortho power of the windowed patch). Use prior_variance_at for one gap on a patch grid.
+    """
+    I = np.asarray(images, dtype=np.float64)
+    I = I / I.mean(axis=(-1, -2), keepdims=True)
+    good = sorted(int(g) for g in good)
+    P = int(config['images']['n_pixel'])
+    ap = int(config['images'].get('apodization_border', 0))
+    w1 = np.ones(P)
+    if ap > 0:
+        hw = np.hanning(2 * ap); w1[:ap] = hw[:ap]; w1[-ap:] = hw[-ap:]
+    W = np.outer(w1, w1)
+    rho = _rho((P, P), cutoff_frequency(config))
+    ib = (rho / bin_width).astype(int)
+    nb = int(ib.max()) + 1
+    cnt = np.maximum(np.bincount(ib.ravel(), minlength=nb), 1)
+    cen = (np.arange(nb) + 0.5) * bin_width
+
+    def power(x):
+        acc, n = np.zeros(nb), 0
+        for y in range(0, x.shape[0] - P + 1, step):
+            for xx in range(0, x.shape[1] - P + 1, step):
+                q = x[y:y + P, xx:xx + P]
+                a = np.abs(np.fft.fft2((q - q.mean()) * W, norm='ortho'))**2
+                acc += np.bincount(ib.ravel(), a.ravel(), nb) / cnt; n += 1
+        return P * P * acc / n
+
+    acc = {}
+    for t in good:
+        for b in [g for g in good if g < t]:
+            for a in [g for g in good if g > t and g - b <= max_gap]:
+                A, _ = blend_anchors(I[[b, t, a]], [0, 2])
+                acc.setdefault(a - b, []).append(power(I[t] - A[1] / A[1].mean()))
+    if not acc:
+        raise ValueError("prior_variance needs a good step between two other good steps")
+    gaps = sorted(acc)
+    table = np.stack([np.mean(acc[g], 0) for g in gaps])
+    wts = np.sqrt(np.array([len(acc[g]) for g in gaps], float))
+    G = np.array(gaps, float)
+    if len(gaps) > 1:
+        coef = np.linalg.lstsq(np.stack([np.ones_like(G), G], 1) * wts[:, None], table * wts[:, None], rcond=None)[0]
+    else:
+        coef = np.stack([table[0], np.zeros(nb)])
+    pw = np.mean([power(I[t]) for t in good], 0)
+    m = (cen > law_band[0]) & (cen < law_band[1]) & (pw > 0)
+    c = np.polyfit(np.log(cen[m]), np.log(pw[m]), 1)
+    law = np.exp(np.polyval(c, np.log(np.maximum(cen, bin_width))))
+    return dict(rho=cen, gaps=np.array(gaps), table=table, coef=coef, power=pw, law=law, slope=float(c[0]), bin_width=bin_width,
+                n_pixel=P, cutoff=cutoff_frequency(config))
+
+
+def prior_variance_at(pv, gap, informed=0.8, max_rho=0.4):
+    """
+    The prior variance of prior_variance `pv` for a mean blended over `gap` steps, on the Fourier grid of a patch:
+    (variance, uninformed), both (n_pixel, n_pixel). The variance is the measured one (the line in the gap where that gap
+    was not measured), replaced by the object's power law where the blend carries no information: where the variance
+    reaches `informed` times the object's power, or beyond max_rho of the cutoff.
+    """
+    gaps = list(pv["gaps"])
+    v = pv["table"][gaps.index(gap)] if gap in gaps else np.maximum(pv["coef"][0] + pv["coef"][1] * gap, pv["table"].min(0))
+    v = np.where((v / np.maximum(pv["power"], 1e-30) > informed) | (pv["rho"] > max_rho), pv["law"], v)
+    P = pv["n_pixel"]
+    ib = np.minimum((_rho((P, P), pv["cutoff"]) / pv["bin_width"]).astype(int), len(v) - 1)
+    return v[ib], pv["law"][ib]
+
+
+def restore_gp(frames, config, images, good, flags=None, transfers=None, psf_error=1.0, max_gap=10, patch=128, stride=64,
+               unpatchify_apodization=6, n_iterations=10, sigma=None, seed=0, window_noise=False, map=map):
+    """
+    Every step of a series restored alone with a Gaussian-process prior (experimental): the flow blend of the good
+    neighbours of `images` as the mean, their measured departure as the variance (prior_variance), the PSFs fitted with
+    the evidence, and at the flagged steps the error of the fitted PSFs as noise (Deconvolution.add_object_prior).
+
+    Measured on synthetic 16-step series with a truth (4 seeds, 4 steps at D/r0 12; images the series of
+    examples/spot_8542_anchor; transfers the usual fits' gains; flags of flag_steps, which found the 4 bad steps in every
+    seed; 2026-12-08/09): bad steps 0.225 against 0.245 for that series, good steps 0.202 against 0.200. The same with the
+    plain flow blend at the flagged steps gave 0.222 at the bad steps.
+
+    Parameters
+    ----------
+    frames : np.ndarray
+        (n_t, n_frames, N, N) one object, each frame divided by its mean.
+    config : dict
+        Configuration of the fit: filter_loss wiener, the joint loss (the time term is not used).
+    images : np.ndarray
+        (n_t, m, m) restorations of the series the mean is blended from, m = N - 2 unpatchify_apodization.
+    good : sequence of int
+        The good steps (sources of the means and of the variance).
+    flags : array-like of bool, optional
+        Steps whose PSFs are not trusted (psf_error there, 0 elsewhere); none by default.
+    transfers : np.ndarray, optional
+        (n_t, n_patches, patch, patch) the gain of `images` blended as the means (blend_transfers): the mean is undone
+        of it. Without it the mean is taken as it is.
+    psf_error : float
+        r at the flagged steps.
+    max_gap, patch, stride, unpatchify_apodization, n_iterations, sigma, seed, map :
+        As prior_variance and restore_series.
+    window_noise : bool
+        As Deconvolution.add_object_prior.
+
+    Returns
+    -------
+    np.ndarray
+        (n_t, m, m) the objects.
+    """
+    import torchmfbd
+
+    frames = np.asarray(frames)
+    n_t, _, N, _ = frames.shape
+    m = N - 2 * unpatchify_apodization
+    I = np.asarray(images, dtype=np.float64)
+    if I.shape != (n_t, m, m):
+        raise ValueError(f"images of shape {I.shape}: expected ({n_t}, {m}, {m})")
+    good = sorted(int(g) for g in good)
+    flags = np.zeros(n_t, bool) if flags is None else np.asarray(flags, bool)
+    if config['optimization'].get('filter_loss') != 'wiener' or config['optimization'].get('loss_type', 'joint') != 'joint':
+        raise ValueError("restore_gp needs filter_loss wiener and the joint loss")
+    cfg = json.loads(json.dumps(copy.deepcopy(config)))
+    cfg['optimization']['half_spectrum'] = False
+    cfg['regularization'] = {k: v for k, v in cfg.get('regularization', {}).items() if not k.startswith('time')}
+    cfg['images']['n_pixel'] = patch
+    pv = prior_variance(I, good, cfg, max_gap=max_gap)
+    means, info = blend_anchors(I / I.mean(axis=(-1, -2), keepdims=True), good)
+    P4 = torchmfbd.Patchify4D()
+
+    def patches(x):
+        return P4.patchify(torch.tensor(np.ascontiguousarray(x, dtype=np.float32))[None], patch_size=patch, stride_size=stride,
+                           flatten_sequences=True)
+
+    def one(t):
+        b, a = int(info['src_b'][t]), int(info['src_a'][t])
+        gap = (a - b) if (b >= 0 and a >= 0) else 2 * abs(t - (a if b < 0 else b))
+        C, U = prior_variance_at(pv, gap)
+        d = torchmfbd.Deconvolution(copy.deepcopy(cfg))
+        torch.manual_seed(seed)
+        d.add_frames(patches(frames[t]), id_object=0, id_diversity=0, diversity=0.0, sigma=sigma)
+        d.set_neighbours(P4.neighbours())
+        mu = np.pad(means[t] / means[t].mean(), unpatchify_apodization, mode='reflect')
+        d.add_object_prior(patches(mu)[:, 0], C, transfer=None if transfers is None else transfers[t], uninformed=U,
+                           psf_error=psf_error if flags[t] else 0.0, evidence=True, window_noise=window_noise)
+        d.deconvolve(infer_object=False, optimizer='lbfgs', simultaneous_sequences=P4.n_patches, n_iterations=n_iterations)
+        o = np.squeeze(P4.unpatchify(d.obj[0].cpu()[:, None], apodization=unpatchify_apodization, weight_type='cosine',
+                                     weight_params=30).numpy())
+        return o
+
+    return np.stack(list(map(one, range(n_t))))
