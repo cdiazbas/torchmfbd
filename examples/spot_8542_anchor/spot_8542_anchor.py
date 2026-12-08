@@ -8,9 +8,10 @@ The wide-band and narrow-band objects are fitted together, so the narrow band ge
 1. Every step on its own, without anchor and without time (the usual fit): the source of the anchors, and the gain of
    its filter.
 2. The good steps (usual contrast above the median), one anchor per step blended from them, its transfer, gate and
-   weight.
+   weight; no anchor at a good step whose anchor comes from more than 2 steps away (drop_far_anchors).
 3. The series in windows of 5 steps with the time term and the anchors (restore_series), and, for comparison, the same
-   with every anchor weight 0 (the time term alone).
+   with every anchor weight 0 (the time term alone). The time term is weighted per frequency by how much the Sun
+   changes between consecutive good steps (change_spectrum), and has the object's own prior (object_prior in the yaml).
 4. The series as kept (departure, flag_steps, hybrid): the usual fit at every step that departs from the blend of its
    good neighbours no more than the good steps do, the anchored one where it departs more; the narrow band on the flags
    of the wide band, mixed per band with the blend of its neighbours.
@@ -30,23 +31,28 @@ not overwrite each other's file). The usual fit, which the anchors need, is shar
 Starting the script again resumes: what is in WORKDIR is not computed again. All GPUs of one type: the same window
 differs by a few per cent between a T4 and a V100S.
 
-On four T4 sharing the windows (2026-12-08): the usual fit of the 49 steps 52 s, each series 16 windows in 100 s. 24
-good steps; anchor weight 30 on all but steps 13 and 19. Wide-band contrast, mean over the steps / good steps / the very
-bad step 16: 0.124 / 0.130 / 0.097 (usual fit), 0.121 / 0.125 / 0.113 (time term), 0.125 / 0.128 / 0.120 (time term +
-anchors); narrow band 0.236 / 0.248 / 0.204, 0.233 / 0.243 / 0.219, 0.236 / 0.245 / 0.225. The change from one step to
-the next (0.02-0.06 / 0.06-0.1 / 0.1-0.2 of the cutoff) around step 16 is 0.104 / 0.540 / 0.994 in the usual fit and
-0.008 / 0.011 / 0.024 with the anchors; between the good steps 1-11, 0.007 / 0.018 / 0.040 and 0.005 / 0.008 / 0.019.
-There is no truth here: look at the maps of anchor_contrast.png.
+On two T4 sharing the windows (2026-12-08): the usual fit of the 49 steps 98 s, each series 16 windows in 200 s. 24
+good steps; anchor weight 30 on all but steps 13 and 19 (gate) and 23 and 46 (anchored from afar); the change between
+good steps has f0 0.85 of the cutoff (16 pairs). Wide-band contrast, mean over the steps / good steps / the very bad
+step 16: 0.124 / 0.130 / 0.097 (usual fit), 0.123 / 0.128 / 0.094 (time term), 0.126 / 0.129 / 0.114 (time term +
+anchors); narrow band 0.236 / 0.248 / 0.204, 0.235 / 0.246 / 0.198, 0.238 / 0.247 / 0.219. With anchors the good steps
+keep 0.95-1.02 of the amplitude of their usual fit at 0.05-0.9 of the cutoff. The change from one step to the next,
+P(O_t - O_t+1) / (P_t + P_t+1) at 0.02-0.06 / 0.06-0.1 / 0.1-0.2 of the cutoff, is around step 16 0.076 / 0.562 / 0.908
+in the usual fit and 0.011 / 0.057 / 0.056 with the anchors; between the good steps 1-11, 0.003 / 0.008 / 0.025 and
+0.002 / 0.005 / 0.014. There is no truth here: look at the maps of anchor_contrast.png.
+
+With one time weight for every frequency and the SNR rule instead (63c7f5d, the same day) the time term tied the series
+more: with anchors the good steps kept 0.90-1.07 of their amplitude, step 16 reached 0.120 and the change around it
+0.002 / 0.003 / 0.004, between good steps 0.002 / 0.004 / 0.009. On synthetic series with a truth the weight per
+frequency restored the good steps next to bad ones better (object error 0.196-0.199 against 0.209-0.213) and the bad
+ones about as well (0.242-0.249 with or without the object's prior, against 0.240-0.243) (docs: lessons).
 
 The anchors seen through the diffraction PSF instead (before 2026-12-08) gave 0.137 / 0.140 / 0.131: the good steps had
 1.09-1.53 times the amplitude of their usual fit at 0.05-0.9 of the cutoff, 0.91-1.03 through the gains. On synthetic
 bursts with a truth the anchor through the gain gave the better object (Deconvolution.add_anchor).
 
-Step 4: only step 16 is flagged (departure 0.194 against a threshold of 0.0399; next 0.039, 0.038, 0.036 at steps 26, 17,
-6). It takes the anchored restoration (wide band 0.097 -> 0.120, narrow band 0.204 -> 0.235), and the change around it
-falls to 0.012 / 0.027 / 0.054. Every other step keeps the usual fit. On this sequence, unlike the CHROMIS one the rule
-was measured on, the series with anchors also changes less from step to step at the good steps, with their contrast
-(0.128 against 0.130): which of the two series to keep is not settled without a truth.
+Step 4: only step 16 is flagged (threshold 0.0399). It takes the anchored restoration (wide band 0.097 -> 0.114, narrow
+band 0.204 -> 0.233), and the change around it falls to 0.010 / 0.059 / 0.067. Every other step keeps the usual fit.
 """
 import copy
 import os
@@ -113,9 +119,15 @@ if __name__ == '__main__':
     anchors, info = torchmfbd.blend_anchors(usual[0], good)
     transfers = torchmfbd.blend_transfers(gains, info)                     # the anchors are seen through these filters
     g = torchmfbd.anchor_gate(anchors, usual[0], torchmfbd.cutoff_frequency(config), border=22)
-    weights = torchmfbd.anchor_weights(g)
+    # no anchor either at a good step whose anchor comes only from steps more than 2 away: the Sun has changed by then
+    weights = torchmfbd.drop_far_anchors(torchmfbd.anchor_weights(g), good, info)
     print(f'good steps {good}')
     print(f'anchor weight 30 at {[t for t in range(T) if weights[t] > 0]}, none at {[t for t in range(T) if weights[t] == 0]}')
+
+    # The time term weighted per frequency by how much the Sun changes between consecutive good steps: little at large
+    # scales, where it hardly changes, and none where it changes as much as it has power
+    change = torchmfbd.change_spectrum(usual[0], good, config)
+    print(f'change between good steps: f0 {change["f0"]:.2f} of the cutoff, from {change["pairs"]} pairs')
 
     # 3. The series with the time term, with the anchors and with every weight 0. Every patch of a window in one batch
     # (9 patches x 5 steps), so that the coupling of the yaml joins all neighbours
@@ -123,7 +135,7 @@ if __name__ == '__main__':
     for name, w in (('anchor', weights), ('time', np.zeros(T))):
         t0 = time.time()
         res = torchmfbd.restore_series([frames[:, 0], frames[:, 1]], config, anchors, w, simultaneous_sequences=45, sigma=0.015,
-                                       map=shared(name), transfers=transfers)
+                                       map=shared(name), transfers=transfers, change_spectrum=change)
         runs[name] = np.stack(res['objects'])                              # (2, T, 244, 244)
         print(f'{name}: {len(set(res["plan"]))} windows, {time.time() - t0:.0f} s')
 

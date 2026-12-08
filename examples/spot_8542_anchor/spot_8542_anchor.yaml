@@ -55,8 +55,12 @@ regularization:
      time:
         lambda : 5.0e-4
         # SNR rule, the library's default: a step whose frames are below SNR 12 leans on a better neighbour, in
-        # proportion; on this sequence it restores the very bad step 16. 0 gives one weight for every link
+        # proportion; on this sequence it restores the very bad step 16. 0 gives one weight for every link. Not
+        # applied when the script weights the time term per frequency (change_spectrum)
         snr_threshold : 12
+        # The object's own prior in the time path: with the weight per frequency a good step without anchor is free
+        # to change, and without the prior its PSFs over-sharpen it
+        object_prior : true
      iuwt1:
         variable : object
         lambda : 0.00
