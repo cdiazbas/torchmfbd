@@ -246,3 +246,15 @@ def test_narrowband_object_restores_with_the_wide_band_psfs(monkeypatch):
         series.narrowband_object(wb, nb, cfg, anchor=np.ones((10, 10)), patch=patch, stride=16, n_iterations=1)
     with pytest.raises(ValueError, match="object2"):
         series.narrowband_object(wb, nb, {k: v for k, v in cfg.items() if k != "object2"}, patch=patch, stride=16)
+
+
+def test_drop_far_anchors_only_at_good_steps_anchored_from_afar():
+    # good 0, 1, 5, 9: step 5 is anchored on 1 and 9 (4 steps away on both sides), step 9 on 5 alone (4 back); steps
+    # 0 and 1 on each other; the bad steps 2-4 and 6-8 keep their anchors whatever their distance
+    good = [0, 1, 5, 9]
+    info = dict(src_b=[-1, 0, 1, 1, 1, 1, 5, 5, 5, 5], src_a=[1, 5, 5, 5, 5, 9, 9, 9, 9, -1])
+    w = np.full(10, 30.0)
+    out = series.drop_far_anchors(w, good, info)
+    assert list(np.flatnonzero(out == 0)) == [5, 9]
+    assert np.all(w == 30.0)                                                    # the input is not changed
+    assert list(np.flatnonzero(series.drop_far_anchors(w, good, info, max_distance=4) == 0)) == []

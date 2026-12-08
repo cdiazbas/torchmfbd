@@ -34,7 +34,7 @@ import numpy as np
 import torch
 from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, label
 
-__all__ = ['fill_dead_pixels', 'select_frames', 'good_steps', 'blend_anchors', 'anchor_gate', 'anchor_weights',
+__all__ = ['change_spectrum', 'fill_dead_pixels', 'select_frames', 'good_steps', 'blend_anchors', 'anchor_gate', 'anchor_weights', 'drop_far_anchors',
            'cutoff_frequency', 'restore_series', 'departure', 'flag_steps', 'band_mix', 'hybrid', 'BAND_MIX',
            'NoiseWhitening', 'narrowband_object', 'blend_transfers']
 
@@ -274,6 +274,43 @@ def anchor_weights(g, threshold=0.88, weight=30.0):
     """
     g = np.asarray(g, dtype=np.float64)
     return np.where(g >= threshold, weight, 0.0)
+
+
+def drop_far_anchors(weights, good, info, max_distance=2):
+    """
+    No anchor for a good step whose anchor comes only from steps more than max_distance away.
+
+    A good step is anchored on the blend of its nearest good neighbours (blend_anchors), so at the end of a run of good
+    steps, or of the series, its anchor can come from a step far back. The Sun has changed by then: on the 8542 series
+    of examples/spot_8542_anchor, step 46, good between bad steps and anchored on step 41 alone, came out over-sharpened
+    as soon as its neighbours stopped holding it (spectral time weight: contrast 0.124 against 0.110 of its usual fit);
+    alone with that anchor it was over-sharpened with any loss (0.126-0.127; 0.111 without the anchor). Without the
+    anchors of steps 23 and 46 (the two such steps) step 46 came to 0.114 and nothing else changed (2026-12-08). Not
+    measured against a truth: the synthetic series had no such step.
+
+    Parameters
+    ----------
+    weights : array-like
+        (n_t,) anchor weights (anchor_weights).
+    good : sequence of int
+        The good steps.
+    info : dict
+        The second output of blend_anchors (src_b, src_a: the steps the anchor of each step comes from, -1 for none).
+    max_distance : int
+        Largest distance, in steps, of the nearest source of a good step's anchor.
+
+    Returns
+    -------
+    numpy.ndarray
+        The weights with those anchors set to 0.
+    """
+    w = np.array(weights, dtype=np.float64, copy=True)
+    for t in good:
+        t = int(t)
+        d = [abs(t - int(s[t])) for s in (info["src_b"], info["src_a"]) if int(s[t]) >= 0]
+        if d and min(d) > max_distance:
+            w[t] = 0.0
+    return w
 
 
 BAND_MIX = ((0.0, 0.06, 0.0), (0.06, 0.1, 0.6), (0.1, 0.15, 0.4), (0.15, 0.2, 0.4), (0.2, 0.3, 0.8))
@@ -640,9 +677,85 @@ def narrowband_object(wb_frames, nb_frames, config, anchor=None, weight=30.0, tr
     return dict(object=o, wb_object=wb_obj, modes=modes, nb_modes=nb_modes)
 
 
+def change_spectrum(images, good, config, band=(0.05, 0.3), step=58):
+    """
+    The power of the change between consecutive steps of a series, per frequency, for the spectral time weight
+    (Deconvolution.set_change_spectrum, restore_series(change_spectrum=...)).
+
+    Measured from restorations without time term (the usual fit) of the good steps: P_O(f), the power of their windowed
+    patches, and the fraction r(f) of it that changes between consecutive good steps. The restorations carry noise
+    and their filter at high frequencies, so r is fitted as (f / f0)^2 in `band` (of the cutoff), where it is small and
+    the noise does not count, and P_delta = 2 min((f / f0)^2, 1) P_O. The f^2 is what small displacements of the
+    structure give: on a synthetic 8542 series the change of the truth followed it at 0.05-0.5 of the cutoff
+    (f0 0.65), and the usual fits gave f0 0.50-0.56 (8542: 0.85) (2026-12-08).
+
+    Parameters
+    ----------
+    images : array-like
+        (n_t, n, n) restorations of the series without time term.
+    good : sequence of int
+        The good steps (good_steps); pairs of consecutive good steps measure the change.
+    config : dict
+        The configuration of the fit: images.n_pixel (the patch), images.apodization_border (its window) and the
+        cutoff (cutoff_frequency).
+    band : tuple of float
+        Frequencies of the fit of f0, in units of the cutoff.
+    step : int
+        Step between the patches cut from each image.
+
+    Returns
+    -------
+    dict
+        rho (frequencies, in units of the cutoff), p (P_delta, in the units of Deconvolution.set_change_spectrum),
+        f0, pairs (the number of pairs).
+    """
+    images = np.asarray(images, dtype=np.float64)
+    good = sorted(int(g) for g in good)
+    pairs = [(t, t + 1) for t in good if t + 1 in good]
+    if not pairs:
+        raise ValueError("change_spectrum needs two consecutive good steps")
+    P = int(config['images']['n_pixel'])
+    ap = int(config['images'].get('apodization_border', 0))
+    if images.shape[-1] < P or images.shape[-2] < P:
+        raise ValueError(f"images of {images.shape[-2:]} are smaller than the patch ({P})")
+    w1 = np.ones(P)
+    if ap > 0:
+        hw = np.hanning(2 * ap); w1[:ap] = hw[:ap]; w1[-ap:] = hw[-ap:]
+    W = np.outer(w1, w1)
+    rho = _rho((P, P), cutoff_frequency(config))
+    corners = [(y, x) for y in range(0, images.shape[-2] - P + 1, step) for x in range(0, images.shape[-1] - P + 1, step)]
+    po, pd = np.zeros((P, P)), np.zeros((P, P))
+    for t in good:
+        a = images[t] / images[t].mean()
+        for y, x in corners:
+            q = a[y:y + P, x:x + P]
+            po += np.abs(np.fft.fft2((q - q.mean()) * W, norm='ortho'))**2
+    for t, u in pairs:
+        a, c = images[t] / images[t].mean(), images[u] / images[u].mean()
+        for y, x in corners:
+            pd += np.abs(np.fft.fft2((a[y:y + P, x:x + P] - c[y:y + P, x:x + P]) * W, norm='ortho'))**2
+    po /= len(good) * len(corners)
+    pd /= len(pairs) * len(corners)
+    edges = np.linspace(0.0, float(rho.max()) + 1e-9, int(np.ceil(rho.max() / 0.025)) + 1)
+    cen, pob, pdb = [], [], []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (rho >= lo) & (rho < hi)
+        if np.any(m):
+            cen.append(0.5 * (lo + hi)); pob.append(po[m].mean()); pdb.append(pd[m].mean())
+    cen, pob, pdb = np.array(cen), np.array(pob), np.array(pdb)
+    m = (cen > band[0]) & (cen < band[1]) & (pdb > 0)
+    if not np.any(m):
+        raise ValueError(f"change_spectrum: no frequency in band {band}")
+    f0 = float(np.sqrt(np.median(cen[m]**2 * 2 * pob[m] / pdb[m])))
+    p = 2 * np.minimum((cen / f0)**2, 1.0) * pob
+    p[0] = p[1]                                     # the mean, removed from every patch
+    p = np.maximum(p, 1e-30)
+    return dict(rho=cen, p=p, f0=f0, pairs=len(pairs))
+
+
 def restore_series(frames, config, anchors, weights, plan=None, patch=128, stride=64, unpatchify_apodization=6,
                    simultaneous_sequences=100, n_iterations=10, optimizer="lbfgs", seed=0, sigma=None, window_done=None, windows=None,
-                   map=map, transfers=None):
+                   map=map, transfers=None, change_spectrum=None):
     """
     Restore a time series in windows of consecutive steps, with the time term and an anchor per step.
 
@@ -680,6 +793,10 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
         (n_t, n_patches, patch, patch) the transfer of each step's anchor in the patches of this fit (blend_transfers
         of the object_gain of usual fits with the same patch and stride); by default the diffraction OTF. Anchors made
         of usual restorations need it (Deconvolution.add_anchor).
+    change_spectrum : dict, optional
+        rho, p (and optionally cap) of change_spectrum: the time term weighted per frequency by the change of the Sun
+        between steps (Deconvolution.set_change_spectrum), with filter_loss wiener_time. By default the configured
+        lambda at every frequency.
 
     Returns
     -------
@@ -738,6 +855,8 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
             pw = torch.stack([patches(np.asarray(x[s0 + k])) for k in range(nw)], dim=1)       # (L, nw, K, n, n)
             d.add_frames(pw, id_object=i, id_diversity=0, diversity=0.0, sigma=sigma)
         d.set_neighbours(P4.neighbours())
+        if change_spectrum is not None:
+            d.set_change_spectrum(change_spectrum['rho'], change_spectrum['p'], **({'cap': change_spectrum['cap']} if 'cap' in change_spectrum else {}))
         tr = None if transfers is None else torch.stack([transfers[s0 + k] for k in range(nw)], dim=1)
         d.add_anchor(torch.stack([DR[s0 + k] for k in range(nw)], dim=1), weight=np.broadcast_to(weights[s0:s0 + nw], (DR[0].shape[0], nw)),
                      transfer=tr)

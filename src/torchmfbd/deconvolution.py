@@ -1827,7 +1827,8 @@ class Deconvolution(object):
         Reg_Space, lambda_s : as in solve_object_time_evolution
         lambda_t : float or torch.Tensor
             One weight for every link, or a real tensor (n_seq, M - 1) with the weight of each link (t, t+1) of each
-            sequence (the SNR rule of the `time` regularization).
+            sequence (the SNR rule of the `time` regularization), or a real tensor (Nx * Ny,) with one weight per
+            frequency for every link (the spectral weight, set_change_spectrum).
 
         Returns:
         --------
@@ -1836,6 +1837,7 @@ class Deconvolution(object):
         n_s, M, J, Nx, Ny = S.shape
         B = Nx * Ny
         per_link = torch.is_tensor(lambda_t) and lambda_t.dim() == 2
+        per_freq = torch.is_tensor(lambda_t) and lambda_t.dim() == 1
 
         sum_S_sq_flat = torch.sum(torch.abs(S)**2, dim=2).reshape(n_s, M, B)
         RHS = torch.sum(torch.conj(S) * D, dim=2).reshape(n_s, M, B)
@@ -1844,14 +1846,28 @@ class Deconvolution(object):
         if M == 1:
             return (RHS / (sum_S_sq_flat + reg_s_flat + 1e-10)).reshape(n_s, M, Nx, Ny)
 
-        lt_max = float(lambda_t.max()) if per_link else float(lambda_t)
+        lt_max = float(lambda_t.max()) if (per_link or per_freq) else float(lambda_t)
         w_freq = torch.sum(sum_S_sq_flat, dim=1)
         no_data = (w_freq <= 1e-6 * lt_max) | (w_freq <= 1e-10 * torch.max(w_freq, dim=1, keepdim=True).values)
         if torch.any(no_data):
             sum_S_sq_flat = torch.where(no_data[:, None, :], torch.ones_like(sum_S_sq_flat), sum_S_sq_flat)
 
         work = torch.complex64 if S.device.type == 'mps' else torch.complex128
-        if per_link:
+        if per_freq:
+            if lambda_t.numel() != B:
+                raise ValueError(f"a weight per frequency needs {B} values (the frequencies of the patch), got {lambda_t.numel()}")
+            lam = lambda_t.to(device=S.device, dtype=sum_S_sq_flat.dtype)[None, None, :]     # (1, 1, B)
+            a = (-lam).expand(n_s, M - 1, B).to(work)
+            c = a
+            d_rows = []
+            for m in range(M):
+                row = sum_S_sq_flat[:, m, :] + reg_s_flat
+                if m > 0:
+                    row = row + lam[:, 0]
+                if m < M - 1:
+                    row = row + lam[:, 0]
+                d_rows.append(row)
+        elif per_link:
             lam = lambda_t.to(device=S.device, dtype=sum_S_sq_flat.dtype)[:, :, None]        # (n_s, M - 1, 1)
             a = (-lam).expand(n_s, M - 1, B).to(work)
             c = a
@@ -1892,6 +1908,51 @@ class Deconvolution(object):
         O_flat = torch.stack(O_list, dim=1)
         O_flat = torch.where(no_data[:, None, :], torch.zeros((), dtype=O_flat.dtype, device=O_flat.device), O_flat)
         return O_flat.reshape(n_s, M, Nx, Ny).to(S.dtype)
+
+    def set_change_spectrum(self, rho, p, cap=10.0):
+        """
+        Weight the time term per frequency by the change of the Sun between steps (filter_loss wiener_time).
+
+        The time term is a Gaussian prior on the change between consecutive steps. With P_delta(f) the expected power of
+        O_t+1 - O_t at frequency f, its weight in the time solve (data weighted by s2 / sigma^2) is
+        lambda(f) = s2 / P_delta(f): small where the Sun changes, large where it does not. The configured `lambda` is one
+        value for every frequency; on the 8542 series of examples/spot_8542_anchor it is 50 to 80 times the weight the
+        change of its good steps calls for at 0.05-0.3 of the cutoff, and about it at 0.7 (2026-12-08), so the steps of a
+        restored series changed 3-6 times less than the usual fits at 0.05-0.5 and the good steps lost 6-10 % of their amplitude there. The
+        SNR rule is not applied: a bad step leans on its neighbours because its own data weigh little.
+
+        Parameters
+        ----------
+        rho : array-like
+            Increasing frequencies, in units of the diffraction cutoff.
+        p : array-like
+            P_delta at rho, in the units of the patches: the power of the ortho Fourier transform of the windowed
+            difference of two consecutive steps divided by their mean (series.change_spectrum).
+        cap : float
+            The weight is at most cap times the configured lambda (scaled as always for the patch size and frame
+            count), at the frequencies where the restorations that measured P_delta had no power.
+        """
+        rho = np.asarray(rho, dtype=np.float64)
+        p = np.asarray(p, dtype=np.float64)
+        if rho.ndim != 1 or rho.shape != p.shape or rho.size < 2:
+            raise ValueError(f"change spectrum: rho and p must be 1-D of the same length >= 2, got {rho.shape} and {p.shape}")
+        if not (np.all(np.isfinite(rho)) and np.all(np.diff(rho) > 0)):
+            raise ValueError("change spectrum: rho must be finite and increasing")
+        if not (np.all(np.isfinite(p)) and np.all(p > 0)):
+            raise ValueError("change spectrum: p must be finite and > 0")
+        if not cap > 0:
+            raise ValueError(f"change spectrum: cap must be > 0, got {cap}")
+        self.change_spectrum = (rho, p, float(cap))
+
+    def spectral_time_weight(self, i, s2, lambda_conf):
+        """The time weight per frequency of object i, s2 / (npix^2 P_delta) (set_change_spectrum), as (npix * npix,)."""
+        rho, p, cap = self.change_spectrum
+        r = self.rho[i].detach().cpu().double().numpy().ravel()
+        pd = np.interp(r, rho, p)
+        s2v = float(torch.as_tensor(s2).detach().double().mean())
+        # the object of the time solve is the fft2 of the patch without normalisation: npix^2 times the ortho power
+        lam = np.minimum(s2v / (self.npix**2 * pd), cap * float(lambda_conf))
+        return torch.tensor(lam, dtype=torch.float64, device=self.rho[i].device)
 
     def plane_spectrum(self, plane, i):
         """
@@ -1998,6 +2059,8 @@ class Deconvolution(object):
                     # lambda_t competes with sum_j |S_j|^2, which scales as n_frames / npix^2: the configured value is
                     # the weight for 64-px patches and 12 frames, and means the same for any patch size and frame count
                     lambda_t = self.time_regularization * (64.0 / self.npix)**2 * (images_tmp.shape[2] / 12.0)
+                    if getattr(self, 'change_spectrum', None) is not None and self.loss_filter == 'wiener_time':
+                        lambda_t = self.spectral_time_weight(i, s2, lambda_t)
                     fresh = True
                 otf_tmp = rearrange(w * otf[i], '(s t) f w h -> s t f w h', t=self.n_t)
                 images_raw = rearrange(images_ft[i], '(s t) f w h -> s t f w h', t=self.n_t)
@@ -2006,7 +2069,8 @@ class Deconvolution(object):
                 out = []
                 if self.loss_filter == 'wiener_time' and fresh:
                     snr_threshold = float(getattr(self, "time_snr_threshold", SNR_RULE_DEFAULT_THRESHOLD))      # set by set_regularizations
-                    if snr_threshold > 0 and self.n_t > 1:
+                    spectral = torch.is_tensor(lambda_t) and lambda_t.dim() == 1
+                    if snr_threshold > 0 and self.n_t > 1 and not spectral:
                         # SNR rule: a link to a step whose frames are below the threshold is weighted up, so that step
                         # leans on its neighbours (and anchors its PSFs) instead of fitting a sharp PSF to its noise.
                         # The SNR comes from the data alone, the same in every evaluation of the fit
