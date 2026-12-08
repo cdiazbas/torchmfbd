@@ -1,11 +1,14 @@
 """The 8542 sequence of spot_8542_time restored with anchors (torchmfbd.series).
 
 Bad steps of a series are restored from their own frames, held by an anchor: an image of the object at the time of the
-burst, the flow blend of the nearest good steps, which enters the fit as one more frame seen through the diffraction PSF.
+burst, the flow blend of the nearest good steps, which enters the fit as one more frame seen through the filter of the
+usual restorations it is made of (their object_gain, blended as the anchor: blend_transfers).
 The wide-band and narrow-band objects are fitted together, so the narrow band gets the PSFs the anchor selected.
 
-1. Every step on its own, without anchor and without time (the usual fit): the source of the anchors.
-2. The good steps (usual contrast above the median), one anchor per step blended from them, its gate and weight.
+1. Every step on its own, without anchor and without time (the usual fit): the source of the anchors, and the gain of
+   its filter.
+2. The good steps (usual contrast above the median), one anchor per step blended from them, its transfer, gate and
+   weight.
 3. The series in windows of 5 steps with the time term and the anchors (restore_series), and, for comparison, the same
    with every anchor weight 0 (the time term alone).
 4. The series as kept (departure, flag_steps, hybrid): the usual fit at every step that departs from the blend of its
@@ -27,18 +30,23 @@ not overwrite each other's file). The usual fit, which the anchors need, is shar
 Starting the script again resumes: what is in WORKDIR is not computed again. All GPUs of one type: the same window
 differs by a few per cent between a T4 and a V100S.
 
-On a T4 (2026-12-06): the usual fit of the 49 steps 185 s, each series 16 windows in 380 s. 24 good steps; anchor weight 30
-on all but steps 13 and 19. Mean wide-band contrast 0.124 (usual fit), 0.121 (time term), 0.137 (time term + anchors);
-the very bad step 16 0.097, 0.113 and 0.131; narrow band 0.236, 0.233 and 0.244. There is no truth here: a higher
-contrast does not tell sharpness from amplified noise, look at the maps of anchor_contrast.png.
+On four T4 sharing the windows (2026-12-08): the usual fit of the 49 steps 52 s, each series 16 windows in 100 s. 24
+good steps; anchor weight 30 on all but steps 13 and 19. Wide-band contrast, mean over the steps / good steps / the very
+bad step 16: 0.124 / 0.130 / 0.097 (usual fit), 0.121 / 0.125 / 0.113 (time term), 0.125 / 0.128 / 0.120 (time term +
+anchors); narrow band 0.236 / 0.248 / 0.204, 0.233 / 0.243 / 0.219, 0.236 / 0.245 / 0.225. The change from one step to
+the next (0.02-0.06 / 0.06-0.1 / 0.1-0.2 of the cutoff) around step 16 is 0.104 / 0.540 / 0.994 in the usual fit and
+0.008 / 0.011 / 0.024 with the anchors; between the good steps 1-11, 0.007 / 0.018 / 0.040 and 0.005 / 0.008 / 0.019.
+There is no truth here: look at the maps of anchor_contrast.png.
 
-Step 4 on four T4 sharing the windows (2026-12-08; usual fit 52 s, each series 100 s): only step 16 is flagged (departure
-0.194 against a threshold of 0.0399; next 0.039, 0.038, 0.036 at steps 26, 17, 6). It takes the anchored restoration
-(wide band 0.097 -> 0.131, narrow band 0.204 -> 0.241), and the change from one step to the next around it falls from
-0.104 and 0.540 (0.02-0.06 and 0.06-0.1 of the cutoff, usual fit) to 0.012 and 0.030, against 0.007 and 0.018 between
-good steps. Every other step keeps the usual fit. On this sequence, unlike the CHROMIS one the rule was measured on, the
-time term with anchors also changes less from step to step at the good steps (0.005 and 0.007) and has more contrast
-there (0.140 against 0.130): which of the two series to keep is not settled without a truth.
+The anchors seen through the diffraction PSF instead (before 2026-12-08) gave 0.137 / 0.140 / 0.131: the good steps had
+1.09-1.53 times the amplitude of their usual fit at 0.05-0.9 of the cutoff, 0.91-1.03 through the gains. On synthetic
+bursts with a truth the anchor through the gain gave the better object (Deconvolution.add_anchor).
+
+Step 4: only step 16 is flagged (departure 0.194 against a threshold of 0.0399; next 0.039, 0.038, 0.036 at steps 26, 17,
+6). It takes the anchored restoration (wide band 0.097 -> 0.120, narrow band 0.204 -> 0.235), and the change around it
+falls to 0.012 / 0.027 / 0.054. Every other step keeps the usual fit. On this sequence, unlike the CHROMIS one the rule
+was measured on, the series with anchors also changes less from step to step at the good steps, with their contrast
+(0.128 against 0.130): which of the two series to keep is not settled without a truth.
 """
 import copy
 import os
@@ -56,7 +64,8 @@ import torchmfbd
 
 
 def usual_fit(frames, static, patch=128, stride=64, n_iterations=10, sigma=0.015, map=map):
-    """Each step on its own: the objects (n_obj, T, m, m) of fits without anchor and without time."""
+    """Each step on its own: the objects (n_obj, T, m, m) of fits without anchor and without time, and the gain of the
+    filter of object 0 in each patch (T, n_patches, patch, patch), the transfer of an anchor made of these objects."""
     P4 = torchmfbd.Patchify4D()
     T, n_obj = frames.shape[:2]
 
@@ -68,10 +77,11 @@ def usual_fit(frames, static, patch=128, stride=64, n_iterations=10, sigma=0.015
                          id_object=i, id_diversity=0, diversity=0.0, sigma=sigma)
         d.set_neighbours(P4.neighbours())
         d.deconvolve(infer_object=False, optimizer='lbfgs', simultaneous_sequences=P4.n_patches, n_iterations=n_iterations)
-        return [np.squeeze(P4.unpatchify(d.obj[i].cpu()[:, None], apodization=6, weight_type='cosine', weight_params=30).numpy()) for i in range(n_obj)]
+        objs = [np.squeeze(P4.unpatchify(d.obj[i].cpu()[:, None], apodization=6, weight_type='cosine', weight_params=30).numpy()) for i in range(n_obj)]
+        return objs, d.object_gain[0].numpy()
 
     out = list(map(fit, range(T)))
-    return np.stack([[o[i] for o in out] for i in range(n_obj)])
+    return np.stack([[o[0][i] for o in out] for i in range(n_obj)]), np.stack([o[1] for o in out])
 
 
 if __name__ == '__main__':
@@ -94,13 +104,14 @@ if __name__ == '__main__':
 
     # 1. The usual fit of every step
     t0 = time.time()
-    usual = usual_fit(frames, static, map=shared('usual'))                  # (2, T, 244, 244)
+    usual, gains = usual_fit(frames, static, map=shared('usual'))           # (2, T, 244, 244), (T, 9, 128, 128)
     print(f'usual fit of {T} steps: {time.time() - t0:.0f} s')
 
     # 2. Anchors of the wide band: the flow blend of the nearest good steps, never measured against the step itself;
     # weight 30 frames where the anchor is at least as sharp as the step's own fit (g >= 0.88), else none
     good, contrast = torchmfbd.good_steps(usual[0])
     anchors, info = torchmfbd.blend_anchors(usual[0], good)
+    transfers = torchmfbd.blend_transfers(gains, info)                     # the anchors are seen through these filters
     g = torchmfbd.anchor_gate(anchors, usual[0], torchmfbd.cutoff_frequency(config), border=22)
     weights = torchmfbd.anchor_weights(g)
     print(f'good steps {good}')
@@ -112,7 +123,7 @@ if __name__ == '__main__':
     for name, w in (('anchor', weights), ('time', np.zeros(T))):
         t0 = time.time()
         res = torchmfbd.restore_series([frames[:, 0], frames[:, 1]], config, anchors, w, simultaneous_sequences=45, sigma=0.015,
-                                       map=shared(name))
+                                       map=shared(name), transfers=transfers)
         runs[name] = np.stack(res['objects'])                              # (2, T, 244, 244)
         print(f'{name}: {len(set(res["plan"]))} windows, {time.time() - t0:.0f} s')
 
@@ -146,10 +157,9 @@ if __name__ == '__main__':
     for a in ax[0, :]:
         a.remove()
     top = fig.add_subplot(gs[0, :])
-    for name, obj, c in (('usual fit', usual, 'C7'), ('time term', runs['time'], 'C0'), ('time term + anchors', runs['anchor'], 'C3'),
-                         ('kept (anchored where flagged)', hybrid, 'C2')):
+    for name, obj, c in (('usual fit', usual, 'C7'), ('time term', runs['time'], 'C0'), ('time term + anchors', runs['anchor'], 'C3')):
         top.plot(con(obj[0]), color=c, label=f'{name}: wide band, mean contrast {con(obj[0]).mean():.3f}')
-    top.plot(np.flatnonzero(flags), con(hybrid[0])[flags], 'C2o', ms=3, label='flagged steps')
+    top.plot(np.flatnonzero(flags), con(usual[0])[flags], 'ko', mfc='none', ms=5, label='flagged steps (kept anchored)')
     top.plot(con(anchors), 'k:', label='anchor')
     top.set_xlabel('time step'); top.set_ylabel('contrast'); top.legend(fontsize=7)
     lo, hi = np.percentile(runs['anchor'][0, worst], [1, 99])

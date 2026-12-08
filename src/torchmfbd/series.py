@@ -17,7 +17,8 @@ it, which enters the fit as one more frame seen through the diffraction PSF (Dec
 7. restore_series: windows of consecutive steps (plan_time_windows) fitted with the time term and the anchors.
 8. departure, flag_steps, hybrid: keep the usual restoration where a step is as close to its neighbours as the good steps
    are, and the anchored one where it is not; in the narrow band mixed per band with the blend of its neighbours
-   (band_mix), on the flags of the wide band.
+   (band_mix), on the flags of the wide band. narrowband_object restores the narrow band of a burst with the PSFs of its
+   anchored wide band, NoiseWhitening whitens a camera whose noise is not white.
 
 Measured on the CHROMIS 2026-05-09 wide-band series (2026-12-05/06; 25 tiles of 512 px, 50 steps at 4.58 s, 55 of 165
 frames per step, T4): on a tile with a sunspot the worst steps went from contrast 0.137 (usual fit) to 0.203 (step 44),
@@ -26,12 +27,16 @@ against 0.195 with the time term and no anchor; over the field, the bad steps 0.
 -> 0.231). An anchor warped onto the step's own soft restoration (an optical flow of 10 px on the worst steps) tore the
 granulation and made the bad steps worse than no anchor at all: the flow must come from the good steps only.
 """
+import copy
+import json
+
 import numpy as np
 import torch
 from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, label
 
 __all__ = ['fill_dead_pixels', 'select_frames', 'good_steps', 'blend_anchors', 'anchor_gate', 'anchor_weights',
-           'cutoff_frequency', 'restore_series', 'departure', 'flag_steps', 'band_mix', 'hybrid', 'BAND_MIX']
+           'cutoff_frequency', 'restore_series', 'departure', 'flag_steps', 'band_mix', 'hybrid', 'BAND_MIX',
+           'NoiseWhitening', 'narrowband_object', 'blend_transfers']
 
 
 def fill_dead_pixels(frames, dilate=2, sigma=6.0, margin=24, zero=1e-6):
@@ -177,6 +182,37 @@ def blend_anchors(images, good, radius=12, smooth=2.0, crop=None):
         info["f"].append(f)
     return np.stack(out).astype(np.float32), info
 
+
+
+def blend_transfers(gains, info):
+    """
+    The transfer of each anchor of blend_anchors: the gains of its good steps blended with the same weights.
+
+    An anchor made of usual restorations is the object seen through their filters, not through the diffraction OTF
+    (Deconvolution.add_anchor, transfer). The flow moves the images but barely their spectra, so the anchor of a step
+    between b and a, (1 - f) b' + f a', has the transfer (1 - f) F_b + f F_a, and a step with one good step on one
+    side that step's.
+
+    Parameters
+    ----------
+    gains : np.ndarray
+        (n_t, ...) the object_gain of each step's usual fit (e.g. (n_t, n_patches, n, n), in the patches of the fit).
+    info : dict
+        The info of blend_anchors (src_b, src_a, f).
+
+    Returns
+    -------
+    np.ndarray
+        (n_t, ...) float32.
+    """
+    G = np.asarray(gains, dtype=np.float32)
+    out = []
+    for b, a, f in zip(info["src_b"], info["src_a"], info["f"]):
+        b, a, f = int(b), int(a), float(f)
+        if b < 0 and a < 0:
+            raise ValueError("blend_transfers: a step without good steps on either side")
+        out.append(G[a] if b < 0 else G[b] if a < 0 else (1.0 - f) * G[b] + f * G[a])
+    return np.stack(out).astype(np.float32)
 
 def cutoff_frequency(config):
     """Diffraction cutoff of the configuration in cycles per pixel: D / lambda in arcsec^-1 times the pixel size."""
@@ -432,9 +468,181 @@ def hybrid(usual, anchored, flags, good, cutoff=None, table=BAND_MIX, radius=12,
     return out
 
 
+class NoiseWhitening:
+    """
+    Whiten the noise of frames whose noise is not white, and undo it on the restored object.
+
+    The fit weighs every frequency by one noise level, taken from the frames' power beyond the cutoff. The noise of the
+    CHROMIS 2026-05-09 narrow band is low-passed (by the resampling of the reduction): its power in band is 1.90-2.13
+    times that beyond the cutoff, at 0.3 and 0.6 of the cutoff, the same in all 11 tunings (tile 1_1, step 44). A fit
+    that takes the noise from beyond the cutoff sees too little of it in band, sharpens its PSFs to explain noise, and its
+    filter passes it: at the bad step 44 the joint fit had 20200 times the usual fit's power at 0.4-0.7 of the cutoff,
+    495 times with the frames whitened, and the grain of the maps was gone (2026-12-07). Whitened, the noise is flat
+    and the fit's single level is right; the object is coloured back afterwards.
+
+    The profile is the radial power of the frames minus their mean, Hann-windowed: take the burst of a step in bad
+    seeing, where the frames differ from their mean by little more than the noise. Below `flat_below` of the cutoff the
+    profile is held at its value there (the residual of the object would dominate it), so the large scales are not
+    touched.
+
+    Parameters
+    ----------
+    frames : np.ndarray
+        (n_frames, ny, nx), one burst of the camera (one tuning).
+    cutoff : float
+        Diffraction cutoff of that camera in cycles per pixel.
+    flat_below : float
+        Below this fraction of the cutoff the filter is 1.
+    bin_width : float
+        Width of the radial bins of the profile, in units of the cutoff.
+    """
+
+    def __init__(self, frames, cutoff, flat_below=0.2, bin_width=0.02):
+        x = np.asarray(frames, dtype=np.float64)
+        if x.ndim != 3 or x.shape[0] < 2:
+            raise ValueError(f"NoiseWhitening needs a burst (n_frames >= 2, ny, nx), got shape {x.shape}")
+        self.cutoff, self.flat_below = float(cutoff), float(flat_below)
+        x = x - x.mean(axis=0, keepdims=True)
+        rho = _rho(x.shape[1:], cutoff)
+        w = np.outer(np.hanning(x.shape[1]), np.hanning(x.shape[2]))
+        p = (np.abs(np.fft.fft2(x * w)) ** 2).mean(axis=0)
+        ib = (rho / bin_width).astype(int)
+        cnt = np.bincount(ib.ravel())
+        ok = cnt > 0
+        self.centres = ((np.arange(cnt.size) + 0.5) * bin_width)[ok]
+        self.profile = (np.bincount(ib.ravel(), p.ravel()) / np.maximum(cnt, 1))[ok]
+        self._s_ref = float(np.interp(self.flat_below, self.centres, self.profile))
+        self._h = {}
+
+    def filter(self, shape):
+        """The whitening filter on the Fourier grid of an image of this shape: sqrt(S(flat_below) / S(rho))."""
+        shape = tuple(int(s) for s in shape)
+        if shape not in self._h:
+            rho = _rho(shape, self.cutoff)
+            s = np.where(rho < self.flat_below, self._s_ref, np.interp(rho, self.centres, self.profile))
+            self._h[shape] = np.sqrt(self._s_ref / s)
+        return self._h[shape]
+
+    def apply(self, frames):
+        """The frames whitened, each about its own mean (float32)."""
+        x = np.asarray(frames, dtype=np.float64)
+        m = x.mean(axis=(-1, -2), keepdims=True)
+        return (np.real(np.fft.ifft2(np.fft.fft2(x - m) * self.filter(x.shape[-2:]))) + m).astype(np.float32)
+
+    def undo(self, image):
+        """An image restored from whitened frames, coloured back (any size: the filter is rebuilt on its grid)."""
+        o = np.asarray(image, dtype=np.float64)
+        m = o.mean(axis=(-1, -2), keepdims=True)
+        return np.real(np.fft.ifft2(np.fft.fft2(o - m) / self.filter(o.shape[-2:]))) + m
+
+
+def narrowband_object(wb_frames, nb_frames, config, anchor=None, weight=30.0, transfer=None, modes_in=None, scale=None, whitening=None,
+                      patch=128, stride=64, unpatchify_apodization=6, n_iterations=10, simultaneous_sequences=25, seed=0):
+    """
+    The narrow-band object of one burst restored with the PSFs of the wide-band frames taken with it, fitted with an
+    anchor.
+
+    The wide-band frames are fitted alone, with the anchor (Deconvolution.add_anchor) when one is given; their PSFs,
+    the KL modes scaled by `scale` (the ratio of the wavelengths, wide over narrow), restore the narrow-band frames with
+    the modes fixed. This is the narrow band of a flagged step in hybrid: at the bad steps of CHROMIS 2026-05-09 (K core,
+    165 wide-band frames, 11 tunings of 15 frames) the wide band of each tuning's 15 frames, anchored on the blend of
+    its good neighbours, gave the PSFs, and the K from them, mixed per band with the blend of the neighbours' K, brought
+    steps 43-46 from 0.237-0.277 to 0.299-0.315 in contrast (sunspot tile; 2026-12-07/08).
+
+    Parameters
+    ----------
+    wb_frames, nb_frames : np.ndarray
+        (n_frames, N, N) taken together, each frame divided by its mean.
+    config : dict
+        Configuration of Deconvolution with object1 the wide band and object2 the narrow band.
+    anchor : np.ndarray, optional
+        (m, m) wide-band anchor on the restored object's grid (m = N - 2 * unpatchify_apodization), e.g. blend_anchors.
+    weight : float
+        Weight of the anchor in equivalent frames.
+    transfer : np.ndarray, optional
+        (n_patches, patch, patch) the anchor's transfer in the patches of this fit (blend_transfers); by default the
+        diffraction OTF (Deconvolution.add_anchor).
+    modes_in : torch.Tensor, optional
+        (n_patches, n_frames, n_modes) start of the wide-band modes, e.g. those of a fit of the whole step sliced to
+        these frames.
+    scale : float, optional
+        Factor from the wide-band modes to the narrow-band ones; by default the wide-band wavelength over the narrow one.
+    whitening : NoiseWhitening, optional
+        Whitening of the narrow-band noise: the frames are whitened before the fit and the object coloured back.
+    patch, stride, unpatchify_apodization, n_iterations, simultaneous_sequences, seed :
+        As restore_series (n_iterations of LBFGS for the wide band).
+
+    Returns
+    -------
+    dict
+        object (m, m) the narrow band; wb_object (m, m) the wide band of the anchored fit; modes the wide-band modes
+        (n_patches, n_frames, n_modes) and nb_modes those the narrow band was restored with.
+    """
+    import torchmfbd
+
+    wb = np.asarray(wb_frames, dtype=np.float32)
+    nb = np.asarray(nb_frames, dtype=np.float32)
+    if wb.shape != nb.shape or wb.ndim != 3:
+        raise ValueError(f"wide band {wb.shape} and narrow band {nb.shape}: expected the same (n_frames, N, N)")
+    if 'object2' not in config:
+        raise ValueError("narrowband_object needs object2 (the narrow band) in the configuration")
+    N = wb.shape[-1]
+    m = N - 2 * unpatchify_apodization
+    if scale is None:
+        scale = float(config['object1']['wavelength']) / float(config['object2']['wavelength'])
+    cfg_wb = copy.deepcopy(config)
+    cfg_wb.pop('object2')
+    cfg_nb = copy.deepcopy(config)
+    cfg_nb['object1'] = copy.deepcopy(config['object2'])
+    cfg_nb.pop('object2')
+    cfg_nb['annealing']['type'] = 'none'
+    cfg_nb['optimization']['lr_modes'] = 0.0
+
+    P4 = torchmfbd.Patchify4D()
+
+    def patches(x):
+        return P4.patchify(torch.tensor(np.ascontiguousarray(x, dtype=np.float32))[None], patch_size=patch, stride_size=stride,
+                           flatten_sequences=True)
+
+    def unp(o):
+        L = o.shape[0]
+        return np.squeeze(P4.unpatchify(o.reshape(L, 1, patch, patch).cpu().float()[:, 0][:, None], apodization=unpatchify_apodization,
+                                        weight_type="cosine", weight_params=30).numpy())
+
+    d = torchmfbd.Deconvolution(json.loads(json.dumps(cfg_wb)))
+    torch.manual_seed(seed)
+    d.add_frames(patches(wb), id_object=0, id_diversity=0, diversity=0.0)
+    d.set_neighbours(P4.neighbours())
+    if anchor is not None:
+        a = np.asarray(anchor, dtype=np.float64)
+        if a.shape != (m, m):
+            raise ValueError(f"anchor of shape {a.shape}: expected ({m}, {m}), the restored object's grid")
+        d.add_anchor(patches(np.pad(a / a.mean(), unpatchify_apodization, mode="reflect")[None])[:, 0], weight=weight, transfer=transfer)
+    kw = dict(modes_in=modes_in) if modes_in is not None else {}
+    d.deconvolve(infer_object=False, optimizer='lbfgs', simultaneous_sequences=simultaneous_sequences, n_iterations=n_iterations, **kw)
+    modes = d.modes.detach().clone()
+    wb_obj = unp(d.obj[0])
+    del d
+    if not torch.isfinite(modes).all():
+        raise FloatingPointError("narrowband_object: the wide-band fit returned non-finite modes")
+
+    x = whitening.apply(nb) if whitening is not None else nb
+    dn = torchmfbd.Deconvolution(json.loads(json.dumps(cfg_nb)))
+    torch.manual_seed(seed)
+    dn.add_frames(patches(x), id_object=0, id_diversity=0, diversity=0.0)
+    dn.set_neighbours(P4.neighbours())
+    nb_modes = modes * scale
+    dn.deconvolve(infer_object=False, optimizer='adam', simultaneous_sequences=simultaneous_sequences, n_iterations=1, modes_in=nb_modes)
+    o = unp(dn.obj[0]).astype(np.float64)
+    del dn
+    if whitening is not None:
+        o = whitening.undo(o)
+    return dict(object=o, wb_object=wb_obj, modes=modes, nb_modes=nb_modes)
+
+
 def restore_series(frames, config, anchors, weights, plan=None, patch=128, stride=64, unpatchify_apodization=6,
                    simultaneous_sequences=100, n_iterations=10, optimizer="lbfgs", seed=0, sigma=None, window_done=None, windows=None,
-                   map=map):
+                   map=map, transfers=None):
     """
     Restore a time series in windows of consecutive steps, with the time term and an anchor per step.
 
@@ -468,6 +676,10 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
         map(fit, starts, lengths) that runs the fits of the windows, as in assemble_time_windows: the built-in map one
         after another, or a SharedFolderMap to share them among the GPUs of several machines (each process that runs
         the same call on the same folder takes the windows nobody has taken, and every one returns the whole series).
+    transfers : np.ndarray, optional
+        (n_t, n_patches, patch, patch) the transfer of each step's anchor in the patches of this fit (blend_transfers
+        of the object_gain of usual fits with the same patch and stride); by default the diffraction OTF. Anchors made
+        of usual restorations need it (Deconvolution.add_anchor).
 
     Returns
     -------
@@ -489,6 +701,8 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
         raise ValueError(f"anchors of shape {anchors.shape}: expected ({n_t}, {m}, {m}), the restored object's grid")
     if weights.shape != (n_t,):
         raise ValueError(f"weights of shape {weights.shape}: expected ({n_t},)")
+    if transfers is not None:
+        transfers = torch.as_tensor(np.asarray(transfers, dtype=np.float32))
 
     P4 = torchmfbd.Patchify4D()
 
@@ -514,6 +728,8 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
     for t in range(n_t):
         Ww = anchors[t].astype(np.float64)
         DR.append(patches(np.pad(Ww / Ww.mean(), off, mode="reflect")[None].astype(np.float32)).float()[:, 0])
+    if transfers is not None and tuple(transfers.shape) != (n_t, *DR[0].shape):
+        raise ValueError(f"transfers of shape {tuple(transfers.shape)}: expected ({n_t}, {DR[0].shape[0]}, {patch}, {patch}), the patches of the fit")
 
     def fit_window(s0, nw):
         d = torchmfbd.Deconvolution(json.loads(json.dumps(copy.deepcopy(config))))
@@ -522,7 +738,9 @@ def restore_series(frames, config, anchors, weights, plan=None, patch=128, strid
             pw = torch.stack([patches(np.asarray(x[s0 + k])) for k in range(nw)], dim=1)       # (L, nw, K, n, n)
             d.add_frames(pw, id_object=i, id_diversity=0, diversity=0.0, sigma=sigma)
         d.set_neighbours(P4.neighbours())
-        d.add_anchor(torch.stack([DR[s0 + k] for k in range(nw)], dim=1), weight=np.broadcast_to(weights[s0:s0 + nw], (DR[0].shape[0], nw)))
+        tr = None if transfers is None else torch.stack([transfers[s0 + k] for k in range(nw)], dim=1)
+        d.add_anchor(torch.stack([DR[s0 + k] for k in range(nw)], dim=1), weight=np.broadcast_to(weights[s0:s0 + nw], (DR[0].shape[0], nw)),
+                     transfer=tr)
         d.deconvolve(infer_object=False, optimizer=optimizer, simultaneous_sequences=simultaneous_sequences, n_iterations=n_iterations)
         objs = [np.stack([unp(d.obj[i][:, k]) for k in range(nw)]) for i in range(len(fr))]
         if window_done is not None:

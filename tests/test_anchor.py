@@ -109,7 +109,7 @@ def test_weight_zero_adds_nothing_to_the_gradient(series):
     modes = (0.3 * torch.randn(9, 5, d.n_modes, generator=torch.Generator().manual_seed(2))).requires_grad_()
     grads, losses = [], []
     for anchored in (False, True):
-        d._anchor_batch = {0: (d.anchor_ft[0][0], d.anchor_ft[0][1])} if anchored else None
+        d._anchor_batch = {0: (d.anchor_ft[0][0], d.anchor_ft[0][1], d.anchor_ft[0][2])} if anchored else None
         _, otf = d.compute_psfs(modes, [torch.zeros(9, 5)])
         loss = d.compute_loss(d.frames_ft, otf, d.sigma)[-1]
         grads.append(torch.autograd.grad(loss, modes)[0]); losses.append(float(loss))
@@ -152,3 +152,81 @@ def test_refused_inputs(series):
     d.add_anchor(obj, 1.0)
     with pytest.raises(NotImplementedError, match="infer_object"):
         d.deconvolve(infer_object=True, optimizer="adam", simultaneous_sequences=9, n_iterations=1)
+
+
+def test_object_gain_is_the_filter_of_the_result(series):
+    # The gain kept by deconvolve is the filter of the restored object: 1 at k = 0, within [0, 1], 0 beyond the
+    # diffraction mask; per sequence, and per sequence and step with time
+    obj, frames = series
+    for time in (False, True):
+        cfg = _cfg(time=time)
+        d = torchmfbd.Deconvolution(cfg); torch.manual_seed(0)
+        d.add_frames(frames if time else frames.reshape(9, *frames.shape[2:]), id_object=0, id_diversity=0, diversity=0.0)
+        d.deconvolve(infer_object=False, optimizer="lbfgs", simultaneous_sequences=9, n_iterations=2)
+        g = d.object_gain[0]
+        assert g.shape == d.obj[0].shape
+        g = g.reshape(-1, *g.shape[-2:])
+        assert torch.allclose(g[:, 0, 0], torch.ones(9))
+        assert float(g.min()) >= 0.0 and float(g.max()) <= 1.0 + 1e-5
+        assert float(g[:, d.mask_diffraction_th[0].cpu() == 0].abs().max()) == 0.0
+
+
+def test_transfer_of_the_diffraction_otf_is_the_default(series):
+    # The transfer argument with the diffraction OTF (normalised to 1 at k = 0) gives the loss of the default
+    obj, frames = series
+    fr = frames.reshape(9, *frames.shape[2:])
+    d0 = torchmfbd.Deconvolution(_cfg()); d0.add_frames(fr, id_object=0, id_diversity=0, diversity=0.0)
+    d0.deconvolve(infer_object=False, optimizer="lbfgs", simultaneous_sequences=9, n_iterations=1)
+    pd = torch.fft.ifft2(d0.psf_diffraction_ft[0]).real.cpu(); pd = pd / pd.sum()
+    Sd = torch.fft.fft2(pd)
+    assert float(Sd.imag.abs().max()) < 1e-5
+    modes = 0.3 * torch.randn(9, 5, d0.n_modes, generator=torch.Generator().manual_seed(2))
+    losses = []
+    for tr in (None, (Sd.real / Sd.real[0, 0]).clamp(min=0)[None].expand(9, -1, -1)):
+        d = torchmfbd.Deconvolution(_cfg()); torch.manual_seed(0)
+        d.add_frames(fr, id_object=0, id_diversity=0, diversity=0.0)
+        d.add_anchor(obj.reshape(9, *obj.shape[-2:]), weight=30.0, transfer=tr)
+        d.deconvolve(infer_object=False, optimizer="lbfgs", simultaneous_sequences=9, n_iterations=1)
+        d._anchor_batch = {0: tuple(d.anchor_ft[0])}
+        _, otf = d.compute_psfs(modes, [torch.zeros(9, 5)])
+        losses.append(float(d.compute_loss(d.frames_ft, otf, d.sigma)[-1]))
+        d._anchor_batch = None
+    assert losses[1] == pytest.approx(losses[0], rel=1e-5)
+
+
+def test_a_restored_anchor_needs_its_transfer(make_synthetic_frames, object_error):
+    # One Sun seen in good seeing and in bad: the usual restoration of the good burst, the anchor of the bad one, is
+    # the object times its filter. Seen through that gain (object_gain) the bad burst's object comes closer to the
+    # truth than seen through the diffraction OTF, which pulls towards anchor / S_d and PSFs too strong (2026-12-08,
+    # seeds 11-13 and two seeings of the anchor: lower error in 6 of 6, fitted MTF at 2-7 cycles 0.91-1.00 of the
+    # true one against 0.85-0.97; this seed 0.0917 against 0.0997)
+    cfg = _cfg()
+    obj, good = make_synthetic_frames(cfg, 8, 5, 0.03, seed=11, amplitude=0.8)
+    dec = torchmfbd.Deconvolution(copy.deepcopy(cfg)); dec.n_o = 1; dec.init_frame_diversity = [[0]]; dec._define_basis()
+    g = torch.Generator().manual_seed(111)
+    modes = 2.5 * torch.randn(8, 5, dec.n_modes, generator=g) / torch.sqrt(torch.arange(dec.n_modes) + 1.0)
+    modes[:, :, 0:2] = 0.0
+    psf, _ = dec.compute_psfs(modes, [torch.zeros(8, 5)])
+    bad = torch.fft.ifft2(torch.fft.fft2(obj)[:, None] * torch.fft.fft2(psf[0])).real + 0.03 * torch.randn(8, 5, *obj.shape[-2:], generator=g)
+    dg = torchmfbd.Deconvolution(copy.deepcopy(cfg)); torch.manual_seed(0)
+    dg.add_frames(good, id_object=0, id_diversity=0, diversity=0.0)
+    dg.deconvolve(infer_object=False, optimizer="lbfgs", simultaneous_sequences=8, n_iterations=10)
+    anchor = dg.obj[0].cpu() / dg.obj[0].cpu().mean(dim=(-1, -2), keepdim=True)
+    errs = []
+    for tr in (None, dg.object_gain[0]):
+        d = torchmfbd.Deconvolution(copy.deepcopy(cfg)); torch.manual_seed(0)
+        d.add_frames(bad, id_object=0, id_diversity=0, diversity=0.0)
+        d.add_anchor(anchor, weight=30.0, transfer=tr)
+        d.deconvolve(infer_object=False, optimizer="lbfgs", simultaneous_sequences=8, n_iterations=10)
+        errs.append(float(object_error(d, obj, bad)[0].mean()))
+    assert errs[1] < 0.95 * errs[0], f"object error {errs[0]:.4f} through the diffraction OTF, {errs[1]:.4f} through the gain"
+
+
+def test_refused_transfers(series):
+    obj, frames = series
+    d = torchmfbd.Deconvolution(_cfg(time=True))
+    d.add_frames(frames, id_object=0, id_diversity=0, diversity=0.0)
+    with pytest.raises(ValueError, match="transfer of shape"):
+        d.add_anchor(obj, 1.0, transfer=torch.ones(3, 3, 8, 8))
+    with pytest.raises(ValueError, match="transfer: finite"):
+        d.add_anchor(obj, 1.0, transfer=-torch.ones_like(obj))

@@ -269,13 +269,25 @@ the library's configuration and LBFGS 10 (November 2026).
 * **Anchors for the bad steps of a real series** (``torchmfbd.series``, ``Deconvolution.add_anchor``). A burst taken
   in bad seeing does not fix the amplitude of its PSFs: a soft object through mild PSFs explains the frames as well as
   a sharp one through strong PSFs. Each step gets an anchor, the flow blend of the nearest good steps (usual contrast
-  above the median) moved to its time, which enters the fit as one more frame seen through the diffraction PSF with
+  above the median) moved to its time, which enters the fit as one more frame (through the diffraction PSF then; see
+  below) with
   the weight of 30 frames, only where it is at least as sharp as the step's own restoration (g >= 0.88). On the
   CHROMIS 2026-05-09 wide band (25 tiles of 512 px, 50 steps, 55 of 165 frames, with the time term) the bad steps went
   from contrast 0.194 to 0.219 over the field and the good ones from 0.225 to 0.231; on a sunspot tile the worst step
   from 0.137 (usual fit) and 0.195 (time term alone) to 0.203. The flow must come from the good steps: the anchor of
   one good step warped onto the bad step's own soft restoration (10 px rms of flow) tore the granulation and was worse
   than no anchor. ``examples/spot_8542_anchor`` runs the whole chain.
+
+* **An anchor made of restorations is seen through their filter, not through the diffraction PSF**
+  (``Deconvolution.object_gain``, ``add_anchor(transfer=...)``, ``series.blend_transfers``). A usual restoration is the
+  object times the gain of its filter, with the diffraction already removed. Modelled as the object through the
+  diffraction OTF, the anchor pulls the fit towards anchor / S_d, sharper than the anchor, and towards PSFs too strong.
+  On synthetic bursts of one Sun in good and in bad seeing, the bad burst anchored on the usual restoration of the good
+  one came closer to the truth through the gain than through S_d in 6 of 6 cases (object error 0.0917 against 0.0997
+  for one of them), its fitted MTF at 2-7 cycles 0.91-1.00 of the true one against 0.85-0.97 (1.24-2.39 without the
+  anchor). On the 8542 example the good steps of the anchored series had 1.09-1.61 times the amplitude of their usual
+  fit at 0.05-0.7 of the cutoff through S_d, 0.93-0.98 through the gain; the bad step 16 kept most of its gain and the
+  same flicker with its neighbours (2026-12-08).
 
 * **Keep the anchored restoration only where a step needs it** (``series.departure``, ``flag_steps``, ``hybrid``). At
   the bad steps every channel keeps a fraction of the large-scale power of its neighbours (wide band and K core 0.27
@@ -293,6 +305,10 @@ the library's configuration and LBFGS 10 (November 2026).
   (``band_mix``). On the sunspot tile, without the mix the bad steps flickered from one step to the next (0.64 at 0.02-0.06 of the cutoff,
   good steps up to 0.31), with it they did not (0.008); the K core of steps 43-46 went from 0.237-0.277 to
   0.300-0.315, next to 0.343 at step 40.
+  ``series.narrowband_object`` makes that narrow band, burst by burst (one tuning's frames), and
+  ``series.NoiseWhitening`` whitens its noise first: the CHROMIS narrow-band noise is low-passed, with 1.9-2.1 times
+  more power in band than beyond the cutoff, where the fit takes its noise level from; unwhitened, the joint fit of the
+  bad step 44 passed 20200 times the usual fit's power at 0.4-0.7 of the cutoff, whitened 495 times.
 
 
 Judging a result without a truth

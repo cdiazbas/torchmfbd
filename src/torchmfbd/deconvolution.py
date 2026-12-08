@@ -1927,6 +1927,8 @@ class Deconvolution(object):
         out_ft = [None] * self.n_o
         out_filter_ft = [None] * self.n_o
         out_filter = [None] * self.n_o
+        # The transfer from the object to the filtered object, per object (see object_gain in deconvolve)
+        self._object_gain = [None] * self.n_o
         
         for i in range(self.n_o):
 
@@ -2076,6 +2078,7 @@ class Deconvolution(object):
                     out_ft[i] = Sconj_I / (Sconj_S + 1e-10)
                             
                 out_filter_ft[i] = out_ft[i] * mask
+                self._object_gain[i] = mask
 
                 # If we want to enforce positivity of the object, we can use ADMM to solve the optimization problem
                 if self.enforce_positive_object:
@@ -2085,8 +2088,10 @@ class Deconvolution(object):
             if (self.image_filter[i] == 'tophat'):
                 if time_coupled:
                     out_ft[i] = time_ft
+                    self._object_gain[i] = self.mask_diffraction_th[i][None, :, :]
                 else:
                     out_ft[i] = Sconj_I / (Sconj_S + s2_term / s_u)
+                    self._object_gain[i] = (Sconj_S / (Sconj_S + s2_term / s_u)).real * self.mask_diffraction_th[i][None, :, :]
                 
                 out_filter_ft[i] = out_ft[i] * self.mask_diffraction_th[i][None, :, :]
 
@@ -2609,9 +2614,10 @@ class Deconvolution(object):
             else:
                 self.XY = XY
 
-    def add_anchor(self, anchor, weight=1.0, id_object=0):
+    def add_anchor(self, anchor, weight=1.0, id_object=0, transfer=None):
         """
-        Add an anchor: an image of the object that enters the fit as one more frame, seen through the diffraction PSF.
+        Add an anchor: an image of the object that enters the fit as one more frame, seen through its transfer: the
+        gain of the restoration it came from (transfer), or by default the diffraction PSF.
 
         A burst taken in bad seeing does not fix the amplitude of its PSFs: a soft object through mild PSFs explains the
         frames as well as a sharp object through strong ones. An anchor, an estimate of the object at the time of the
@@ -2619,6 +2625,15 @@ class Deconvolution(object):
         D_a = O S_d, with S_d the diffraction OTF, to the joint loss of every evaluation of the fit, with the frames' mean
         noise. Its weight M counts it as M frames: the anchor's spectrum and its OTF are multiplied by sqrt(M). The
         object of the result is computed from the frames alone; the anchor acts through the PSFs it selects.
+
+        An anchor made of restored objects is not O S_d but O F, with F the gain of the filter of those restorations
+        (the diffraction already removed): seen through S_d it pulls the fit towards anchor / S_d, an object sharper
+        than the anchor, and towards PSFs stronger than true. Give it its transfer, the object_gain of the fits it was
+        made from (blended as the anchor was, see torchmfbd.blend_transfers): D_a = O F. On the 8542 series of
+        examples/spot_8542_anchor (49 steps, 12 frames, M = 30) the good steps of the anchored series had 1.09-1.61
+        times the amplitude of their usual fit at 0.05-0.7 of the cutoff and 1.32 beyond it (noise) through S_d,
+        0.93-0.98 and 0.96 through F; the bad step 16 kept most of its gain (contrast 0.079 usual, 0.119 and 0.105) and
+        the same flicker with its neighbours (2026-12-08).
 
         A sequence with weight 0 still carries the frame, with OTF 0 and data 0 except its k = 0 term, set to the mean
         k = 0 term of its frames (the s_u prior sees the same mean): it adds nothing to the object or the gradient of the
@@ -2641,6 +2656,9 @@ class Deconvolution(object):
             Weight in equivalent frames: a scalar, or one per sequence ((n_sequences,) or (n_sequences, n_t)).
         id_object : int
             The object whose frames the anchor joins.
+        transfer : torch.Tensor or np.ndarray, optional
+            The anchor's transfer on the Fourier grid of the frames (unshifted, as object_gain), the shape of the
+            anchor; by default the diffraction OTF.
         """
         if len(self.frames) == 0:
             raise ValueError("add_anchor needs the frames first: call add_frames before add_anchor")
@@ -2661,7 +2679,15 @@ class Deconvolution(object):
             w = w.reshape(-1)
         if w.shape != (n_seq_t,) or bool((w < 0).any()) or not bool(torch.isfinite(w).all()):
             raise ValueError(f"anchor weight: a scalar or {n_seq_t} values >= 0 (one per sequence), got shape {tuple(w.shape)}")
-        self.anchors[id_object] = (anchor, w)
+        if transfer is not None:
+            transfer = torch.as_tensor(np.asarray(transfer), dtype=torch.float32)
+            if transfer.ndim == 4:
+                transfer = rearrange(transfer, 's t h w -> (s t) h w')
+            if tuple(transfer.shape) != tuple(anchor.shape):
+                raise ValueError(f"transfer of shape {tuple(transfer.shape)}: expected that of the anchor, {tuple(anchor.shape)}")
+            if not bool(torch.isfinite(transfer).all()) or bool((transfer < 0).any()):
+                raise ValueError("transfer: finite values >= 0")
+        self.anchors[id_object] = (anchor, w, transfer)
         self.logger.info(f"Anchor for object {id_object}: weight {float(w.min()):g}-{float(w.max()):g} frames, {int((w == 0).sum())} of {n_seq_t} sequences without")
 
     def _anchor_frames(self, frames_ft, otf, sigma):
@@ -2669,10 +2695,13 @@ class Deconvolution(object):
         if self._anchor_batch is None:
             return frames_ft, otf, sigma
         frames_ft, otf, sigma = list(frames_ft), list(otf), list(sigma)
-        for i, (D, s) in self._anchor_batch.items():
+        for i, (D, s, F) in self._anchor_batch.items():
             pd = torch.fft.ifft2(self.psf_diffraction_ft[i]).real.to(otf[i].device)
             pd = pd / pd.sum(dim=(-1, -2), keepdim=True)
             Sd = torch.fft.fft2(pd, norm="ortho").to(otf[i].dtype).reshape(1, 1, *otf[i].shape[-2:]).expand(otf[i].shape[0], 1, *otf[i].shape[-2:])
+            if F is not None:
+                # the transfer with the normalisation of the diffraction OTF at k = 0
+                Sd = (Sd[:, :, 0:1, 0:1].real * F.to(otf[i].device, Sd.real.dtype)[:, None]).to(otf[i].dtype)
             D = D.to(frames_ft[i].device, frames_ft[i].dtype)
             s = s.to(frames_ft[i].device, otf[i].real.dtype)
             D = D * s[:, None, None]
@@ -3344,11 +3373,11 @@ class Deconvolution(object):
                 raise NotImplementedError("add_anchor works with the joint loss (infer_object=False)")
             if self.follow_motion_on:
                 raise NotImplementedError("add_anchor does not follow the motion: set follow_motion to 0")
-            for i, (anchor, w) in self.anchors.items():
+            for i, (anchor, w, transfer) in self.anchors.items():
                 if i >= self.n_o:
                     raise ValueError(f"anchor for object {i}, but the frames have {self.n_o} objects")
                 ap, _ = util.apodize(anchor[:, None], self.window, gradient=self.remove_gradient_apodization)
-                self.anchor_ft[i] = (torch.fft.fft2(ap[:, 0], norm=self.fft_norm).cpu(), torch.sqrt(w))
+                self.anchor_ft[i] = (torch.fft.fft2(ap[:, 0], norm=self.fft_norm).cpu(), torch.sqrt(w), transfer)
 
         # Define all basis
         self._define_basis()
@@ -3462,6 +3491,7 @@ class Deconvolution(object):
         self.psf_seq = [None] * n_sequences
         self.degraded_seq = [None] * n_sequences
         self.obj_seq = [None] * n_sequences
+        self.gain_seq = [None] * n_sequences
         self.obj_diffraction_seq = [None] * n_sequences
         self.obj_infer_seq = [None] * n_sequences
         self.n_active_seq = [None] * n_sequences
@@ -3526,7 +3556,7 @@ class Deconvolution(object):
             n_seq = len(seq)
 
             # Anchors of the sequences of this batch, appended to the frames in compute_loss
-            self._anchor_batch = {i: (D[seq], s[seq]) for i, (D, s) in self.anchor_ft.items()} if self.anchor_ft else None
+            self._anchor_batch = {i: (D[seq], s[seq], None if F is None else F[seq]) for i, (D, s, F) in self.anchor_ft.items()} if self.anchor_ft else None
 
             # Quantities of the time path that depend only on the frames of this batch (compute_object)
             self._time_constants = {}
@@ -4155,6 +4185,8 @@ class Deconvolution(object):
                 pars_s0_arg = pars_s0_torch if self.loss_type == 'marginal' else None
                 pars_s2_arg = pars_s2_torch if (self.loss_type == 'marginal' and 'psd' in self.config) else None
                 obj_ft, obj_filter_ft, obj_filter = self.compute_object(frames_ft, otf, sigma_seq, plane_seq, pars_s0=pars_s0_arg, pars_s2=pars_s2_arg)
+            self.gain_seq[i_seq] = None if infer_object or any(g is None for g in self._object_gain) else \
+                [g.detach().real.float().expand(obj_filter[k].shape[0], -1, -1).cpu() for k, g in enumerate(self._object_gain)]
                                    
 
             obj_filter_diffraction = [None] * self.n_o
@@ -4218,6 +4250,16 @@ class Deconvolution(object):
         self.obj = [None] * self.n_o
         self.obj_diffraction = [None] * self.n_o
         self.pars_s0 = [None] * self.n_o        
+
+        # The transfer from the object to the restored object of each sequence (object_gain): the Scharmer, binary or
+        # garrote gain times the diffraction mask, or the Wiener gain of tophat; a restored object used as an anchor
+        # is seen through it (add_anchor, transfer). In the time path with tophat only the diffraction mask
+        self.object_gain = [None] * self.n_o
+        if all(g is not None for g in self.gain_seq):
+            for i in range(self.n_o):
+                self.object_gain[i] = torch.cat([g[i] for g in self.gain_seq], dim=0)
+                if self.time_present:
+                    self.object_gain[i] = rearrange(self.object_gain[i], '(s t) h w -> s t h w', t=self.n_t, s=self.n_seq)
 
         # for i in range(self.n_o):
         self.modes = torch.cat(self.modes_seq, dim=0)

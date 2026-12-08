@@ -104,9 +104,9 @@ def test_restore_series_runs_the_windows_with_anchors(monkeypatch):
     seen = []
     add = torchmfbd.Deconvolution.add_anchor
 
-    def spy(self, anchor, weight=1.0, id_object=0):
-        seen.append((tuple(anchor.shape), np.array(weight).copy()))
-        return add(self, anchor, weight=weight, id_object=id_object)
+    def spy(self, anchor, weight=1.0, id_object=0, transfer=None):
+        seen.append((tuple(anchor.shape), np.array(weight).copy(), transfer))
+        return add(self, anchor, weight=weight, id_object=id_object, transfer=transfer)
 
     monkeypatch.setattr(torchmfbd.Deconvolution, "add_anchor", spy)
     plan = [(0, 2), (0, 2), (2, 2), (2, 2)]
@@ -116,8 +116,28 @@ def test_restore_series_runs_the_windows_with_anchors(monkeypatch):
     assert seen[0][0][1] == 2 and np.array_equal(seen[0][1][0], [30.0, 0.0])
     assert out["objects"][0].shape == (T, N - 12, N - 12)
     assert np.isfinite(out["objects"][0]).all()
+    assert seen[0][2] is None
     with pytest.raises(ValueError, match="anchors of shape"):
         series.restore_series(frames, cfg, anchors[:, :10], np.ones(T), plan=plan, patch=patch, stride=16)
+    # With the transfers of the anchors, each window gets those of its steps
+    L = seen[0][0][0]
+    tr = np.stack([np.full((L, patch, patch), 0.1 * (t + 1), np.float32) for t in range(T)])
+    seen.clear()
+    series.restore_series(frames, cfg, anchors, [30.0, 0.0, 30.0, 30.0], plan=plan, patch=patch, stride=16,
+                          simultaneous_sequences=100, n_iterations=1, transfers=tr)
+    assert seen[1][2].shape == (L, 2, patch, patch)
+    assert np.allclose(seen[1][2][:, 0], 0.3) and np.allclose(seen[1][2][:, 1], 0.4)
+    with pytest.raises(ValueError, match="transfers of shape"):
+        series.restore_series(frames, cfg, anchors, np.ones(T), plan=plan, patch=patch, stride=16, transfers=tr[:, :1])
+
+
+def test_blend_transfers_blends_as_the_anchors():
+    g = np.stack([np.full((2, 4, 4), v, np.float32) for v in (1.0, 2.0, 3.0, 4.0)])
+    info = dict(src_b=[-1, 0, 0, 2], src_a=[1, 2, 2, -1], f=[0.0, 0.5, 0.25, 0.0])
+    out = series.blend_transfers(g, info)
+    assert np.allclose(out[:, 0, 0, 0], [2.0, 2.0, 1.5, 3.0])
+    with pytest.raises(ValueError, match="either side"):
+        series.blend_transfers(g, dict(src_b=[-1], src_a=[-1], f=[0.0]))
 
 
 def _drifting(n_t=7, n=128, bad=(3,), seed=0):
@@ -171,3 +191,58 @@ def test_hybrid_changes_only_the_flagged_steps():
     blend = series.blend_anchors(anchored, good)[0][3]
     assert np.allclose(nb[3], series.band_mix(anchored[3] / anchored[3].mean(), blend, 1.0) * usual[3].mean())
     assert np.array_equal(series.hybrid(usual, anchored, np.zeros(7, bool), good), usual.astype(np.float64))
+
+
+def test_noise_whitening_flattens_coloured_noise_and_undoes_itself():
+    # Frames of a flat object with low-passed noise: whitened, the noise power is flat in band; undo inverts apply
+    rng = np.random.default_rng(2)
+    n, cutoff = 96, 0.4
+    rho = np.hypot(*np.meshgrid(np.fft.fftfreq(n), np.fft.fftfreq(n), indexing="ij")) / cutoff
+    colour = 1.0 / (1.0 + (rho / 0.5) ** 4)                       # noise power falls past half the cutoff
+    noise = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((40, n, n))) * np.sqrt(colour)))
+    frames = (1.0 + 0.01 * noise).astype(np.float32)
+    wh = series.NoiseWhitening(frames, cutoff)
+    w = np.outer(np.hanning(n), np.hanning(n))
+    x = wh.apply(frames).astype(np.float64)
+    p = (np.abs(np.fft.fft2((x - x.mean(axis=0)) * w)) ** 2).mean(axis=0)
+    band = lambda lo, hi: p[(rho >= lo) & (rho < hi)].mean()
+    raw = (np.abs(np.fft.fft2((frames - frames.mean(axis=0)) * w)) ** 2).mean(axis=0)
+    assert raw[(rho >= 0.8) & (rho < 1.0)].mean() / raw[(rho >= 0.2) & (rho < 0.3)].mean() < 0.3    # coloured before
+    assert 0.85 < band(0.8, 1.0) / band(0.2, 0.3) < 1.15                                              # flat after
+    assert np.allclose(wh.filter((n, n))[rho < 0.2], 1.0)
+    img = _scene(n=84, seed=7)
+    assert np.allclose(wh.undo(wh.apply(img[None])[0]), img, atol=1e-5)                              # any grid
+    with pytest.raises(ValueError):
+        series.NoiseWhitening(frames[0], cutoff)
+
+
+def test_narrowband_object_restores_with_the_wide_band_psfs(monkeypatch):
+    # The narrow band is restored with the modes of the wide-band fit times the wavelength ratio, the modes fixed
+    with open(HERE / "joint.yaml") as f:
+        cfg = yaml.safe_load(f)
+    cfg["optimization"]["gpu"] = -1
+    cfg["optimization"]["filter_loss"] = "wiener"
+    cfg["object2"]["wavelength"] = 8000.0
+    N, patch = 48, 32
+    rng = np.random.default_rng(3)
+    wb = (1.0 + 0.05 * rng.standard_normal((3, N, N))).astype(np.float32)
+    nb = (1.0 + 0.05 * rng.standard_normal((3, N, N))).astype(np.float32)
+    calls = []
+    dec = torchmfbd.Deconvolution.deconvolve
+
+    def spy(self, *a, **kw):
+        calls.append(dict(lr_modes=self.config["optimization"]["lr_modes"], modes_in=kw.get("modes_in")))
+        return dec(self, *a, **kw)
+
+    monkeypatch.setattr(torchmfbd.Deconvolution, "deconvolve", spy)
+    wh = series.NoiseWhitening(nb, 0.3)
+    out = series.narrowband_object(wb, nb, cfg, anchor=np.ones((N - 12, N - 12)), patch=patch, stride=16, n_iterations=1,
+                                   simultaneous_sequences=100, whitening=wh)
+    assert len(calls) == 2 and calls[1]["lr_modes"] == 0.0
+    assert torch.allclose(calls[1]["modes_in"], out["modes"] * (8542.0 / 8000.0))
+    assert out["object"].shape == (N - 12, N - 12) and np.isfinite(out["object"]).all()
+    assert out["wb_object"].shape == (N - 12, N - 12)
+    with pytest.raises(ValueError, match="anchor of shape"):
+        series.narrowband_object(wb, nb, cfg, anchor=np.ones((10, 10)), patch=patch, stride=16, n_iterations=1)
+    with pytest.raises(ValueError, match="object2"):
+        series.narrowband_object(wb, nb, {k: v for k, v in cfg.items() if k != "object2"}, patch=patch, stride=16)
