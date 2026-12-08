@@ -138,6 +138,9 @@ def test_departure_flags_the_soft_step_only():
     assert flags[3] and flags[[1, 2, 4, 5]].sum() == 1 and not flags[[0, 6]].any()
     assert thr == pytest.approx(np.percentile(d[[1, 2, 4, 5]], 95))
     assert series.flag_steps(d, good, threshold=0.1)[0].tolist() == [False, False, False, True, False, False, False]
+    kept, thr_k = series.flag_steps(d, good, keep=good)          # the good steps are never flagged; same threshold
+    assert kept.tolist() == [False, False, False, True, False, False, False] and thr_k == thr
+    assert not series.flag_steps(d, good, threshold=0.1, keep=[3])[0].any()
     assert series.flag_steps(d, good, threshold=1.0)[0].sum() == 0
     with pytest.raises(ValueError):
         series.flag_steps(d, [0, 6])

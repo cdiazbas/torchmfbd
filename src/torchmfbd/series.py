@@ -303,7 +303,7 @@ def departure(images, good, cutoff, band=(0.02, 0.06), radius=12, smooth=2.0):
     return d
 
 
-def flag_steps(d, good, threshold=None, q=95.0):
+def flag_steps(d, good, threshold=None, q=95.0, keep=()):
     """
     The steps that depart from their neighbours more than the good steps do from theirs.
 
@@ -317,6 +317,12 @@ def flag_steps(d, good, threshold=None, q=95.0):
     seeing degraded were missed (32-34 of 44 bad tunings), and kept a visible dip in contrast; by the wide-band step all
     44 were flagged, none of 55 good, and the flicker of the bad steps fell within that of the good ones (2026-12-08).
 
+    Pass the steps a seeing proxy calls good as `keep`: the threshold flags about 100 - q % of the good steps by
+    construction, and a flagged good step trades its own restoration for the anchored one. On tile 1_1, steps 38-49, the
+    sharpest step (40, d 0.0483 against 0.0454) was flagged and softened (wide band 0.242 -> 0.230, K core 0.343 ->
+    0.329); kept, the flags were 4 of 4 bad steps and none of 6 good, and nothing else changed on two tiles and two
+    windows of bad steps (2026-12-08).
+
     Parameters
     ----------
     d : array-like
@@ -327,6 +333,8 @@ def flag_steps(d, good, threshold=None, q=95.0):
         Fixed threshold, e.g. one calibrated on another tile of the same data set.
     q : float
         Percentile of d over the good steps.
+    keep : iterable of int
+        Steps never flagged, whatever their d (e.g. the good steps by a seeing proxy).
 
     Returns
     -------
@@ -342,7 +350,9 @@ def flag_steps(d, good, threshold=None, q=95.0):
         if dg.size == 0:
             raise ValueError("flag_steps: no good step with a finite departure to take the threshold from")
         threshold = float(np.percentile(dg, q))
-    return np.where(np.isfinite(d), d, -np.inf) > threshold, float(threshold)
+    flags = np.where(np.isfinite(d), d, -np.inf) > threshold
+    flags[[int(k) for k in keep]] = False
+    return flags, float(threshold)
 
 
 def band_mix(image, reference, cutoff, table=BAND_MIX):

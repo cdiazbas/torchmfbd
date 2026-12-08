@@ -283,7 +283,9 @@ the library's configuration and LBFGS 10 (November 2026).
   its good neighbours at 0.02-0.06 of the cutoff more than 95 % of the good steps do; the others keep the usual fit,
   unchanged. On the CHROMIS 2026-05-09 series, with the threshold of a sunspot tile (0.0454, 10 of its 11 bad steps
   flagged), the wide band of three other tiles (plage, umbra, quiet Sun) flagged every bad step of 43-46 and no good
-  one, and in plage and quiet Sun their contrast rose from 0.046-0.066 to 0.080-0.094.
+  one, and in plage and quiet Sun their contrast rose from 0.046-0.066 to 0.080-0.094. A good step can still pass
+  the threshold (by construction 5 % of them): on the sunspot tile the sharpest step was flagged and softened (0.242
+  to 0.230), so the steps a seeing proxy calls good are kept as they are (``flag_steps(..., keep=good)``).
   The narrow band is flagged by the wide band's step: flagged tuning by tuning, a step whose seeing changed during its
   scan kept its best tunings unflagged (32-34 of 44 bad tunings flagged) and a dip in contrast; by the wide band's
   step all 44 were flagged and none of the 55 good ones, on each of the three tiles. At a flagged step the
