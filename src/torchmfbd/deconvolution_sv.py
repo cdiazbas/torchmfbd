@@ -104,9 +104,30 @@ class DeconvolutionSV(Deconvolution):
                 self.coeffs_diffraction /= np.sum(self.coeffs_diffraction)
                             
                 min_coeff = np.min(self.coeffs_diffraction[self.coeffs_diffraction > 0])
-                ind = np.where(self.coeffs_diffraction == 0)[0]            
+                ind = np.where(self.coeffs_diffraction == 0)[0]
                 self.modes_init = np.copy(self.coeffs_diffraction)
-                self.modes_init[ind] = 0.1 * min_coeff * np.random.rand(len(ind))            
+                self.modes_init[ind] = 0.1 * min_coeff * np.random.rand(len(ind))
+
+            # Gaussian prior on the coefficients of each node and frame: the mean and covariance of the coefficients of
+            # the training PSFs, as fractions of unit area (the quantity the fit uses), with a ridge of 1e-3 of the
+            # largest eigenvalue. Its weight psf.coefficients_prior = 1 is the Bayesian one (see deconvolve)
+            self.coefficients_prior = float(self.config['psf'].get('coefficients_prior', 0.0))
+            if self.coefficients_prior < 0:
+                raise ValueError(f"psf.coefficients_prior must be >= 0, got {self.coefficients_prior}")
+            if self.coefficients_prior > 0:
+                if self.psf_model.lower() != 'nmf':
+                    raise ValueError("psf.coefficients_prior needs the nmf model (coefficients that are fractions of the PSF)")
+                if 'coeffs' not in f.files:
+                    raise ValueError(f"psf.coefficients_prior needs the coefficients of the training PSFs ('coeffs') in {self.basis_file}")
+                if basis_power != 1.0:
+                    self.logger.warning("psf.coefficients_prior is computed from the atoms before the 'fat wing' power")
+                c = f['coeffs'][:, 0:self.n_modes] * f['basis'][0:self.n_modes, :].sum(axis=1)[None, :]
+                q = c / np.sum(c, axis=1, keepdims=True)
+                cov = np.cov(q.T)
+                cov += 1e-3 * np.linalg.eigvalsh(cov).max() * np.eye(self.n_modes)
+                self.prior_mean = torch.tensor(q.mean(axis=0).astype('float32')).to(self.device)
+                self.prior_precision = torch.tensor(np.linalg.inv(cov).astype('float32')).to(self.device)
+                self.logger.info(f"  * Prior on the coefficients from {q.shape[0]} training PSFs, weight {self.coefficients_prior:g}")
         else:
             raise Exception(f"Spatially variant deconvolution cannot be used with PSF model {self.psf_model}")
                           
@@ -389,6 +410,24 @@ class DeconvolutionSV(Deconvolution):
             rz = rz_new
             k += 1
         return obj.detach(), k, float(torch.linalg.norm(r) / (rhs + 1e-30))
+
+    def coefficient_prior(self, modes, s2, n_batches):
+        """
+        The Gaussian prior on the coefficients in the units of the MSE: the MSE is a mean of weight * (syn - frames)^2,
+        weight = s2 / sigma^2 with s2 the mean noise variance of the sequence, so it is (2 s2 / M) times the
+        log-likelihood chi^2 / 2, M = n_seq n_f n^2 / n_batches pixels per mean. The prior -log p = 1/2 sum dq^T S^-1 dq
+        enters with the same factor: (s2 / M) sum over sequences, frames and nodes of dq^T S^-1 dq, times
+        psf.coefficients_prior (1 = the Bayesian weight).
+
+        modes: (n_seq, n_f, n_modes, gy, gx) before the softplus; s2: (n_seq,).
+        """
+        scale = self.config['optimization'].get('softplus_scale', 1.0)
+        q = F.softplus(scale * modes) / scale
+        q = q / (torch.sum(q, dim=2, keepdim=True) + 1e-12)
+        dq = rearrange(q, 'b nf nm gy gx -> b (nf gy gx) nm') - self.prior_mean
+        maha = torch.sum((dq @ self.prior_precision) * dq, dim=(1, 2))
+        n_seq = modes.shape[0]
+        return self.coefficients_prior * torch.sum(s2 * maha) * n_batches / (n_seq * self.n_f * self.npix**2)
 
     def grids_to_pixels(self, tiptilt, modes, n_seq):
         """Tip-tilt and modes from their grids to the pixels of the patch, as the optimization loop spreads them."""
@@ -726,6 +765,11 @@ class DeconvolutionSV(Deconvolution):
                 # Modes regularization                
                 for index in self.index_regularization['modes']:
                     loss_modes += self.regularization[index](modes_infer)
+
+                # Prior on the coefficients, with the mean noise variance of each sequence (averaged over the objects)
+                if self.coefficients_prior > 0:
+                    s2_prior = torch.stack([torch.mean(sigma_seq[i]**2, dim=1) for i in range(self.n_o)]).mean(dim=0)
+                    loss_modes += self.coefficient_prior(modes_infer, s2_prior, len(indices))
 
                 # Object regularization (the eliminated object's prior is reported only: it has no gradient for the PSFs here)
                 if self.object_mode == 'joint':

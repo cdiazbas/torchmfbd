@@ -24,13 +24,15 @@ def basis_file(tmp_path):
         p = np.exp(-((x - dx)**2 + (y - dy)**2) / (2 * s**2))
         psfs.append(p / p.sum())
     diffraction = np.exp(-(x**2 + y**2) / (2 * 0.8**2))
+    # coefficients of 500 'training PSFs': fractions from a Dirichlet distribution (the atoms have unit area)
+    coeffs = rng.dirichlet(np.full(NMODES, 0.5), size=500)
     f = tmp_path / "basis.npz"
     np.savez(f, basis=np.array(psfs).reshape(NMODES, -1).astype('float32'), psf_diffraction=diffraction / diffraction.sum(),
-             info=np.array([8542.0, 100.0, 0.059, 0.0]))
+             info=np.array([8542.0, 100.0, 0.059, 0.0]), coeffs=coeffs)
     return str(f)
 
 
-def config(basis_file, object_mode=None, iuwt=False):
+def config(basis_file, object_mode=None, iuwt=False, prior=None):
     c = {
         'telescope': {'diameter': 100.0, 'central_obscuration': 0.0},
         'images': {'n_pixel': NPIX, 'wavelength': 8542.0, 'pix_size': 0.059, 'apodization_border': 4,
@@ -47,6 +49,8 @@ def config(basis_file, object_mode=None, iuwt=False):
         c['optimization']['object'] = object_mode
     if iuwt:
         c['regularization']['iuwt1'] = {'variable': 'object', 'lambda': 0.0003, 'nbands': 3}
+    if prior is not None:
+        c['psf']['coefficients_prior'] = prior
     return c
 
 

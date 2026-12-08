@@ -185,6 +185,22 @@ The synthetic frames are prepared as the observed ones: the frames are apodized 
 (the mean, or the plane with ``images.remove_gradient_apodization``, taken out, then the window), so the model blurs the
 object and applies the window to the result. The object itself is not apodized, and is returned without the window.
 
+A prior on the PSF coefficients
+-------------------------------
+
+With ``psf.coefficients_prior: 1.0`` the NMF coefficients of every node and frame, as fractions of a PSF of unit area,
+get a Gaussian prior: the mean and covariance of the coefficients of the PSFs the basis was trained on (the ``coeffs``
+array that ``torchmfbd.Basis`` saves with the basis), with a ridge of 1e-3 of the largest eigenvalue. The prior is in
+the units of the MSE, scaled by the mean noise variance of the burst, so the weight 1 is the Bayesian one; 0 (the
+default) switches it off. Without it the 150 free coefficients of a node fit noise: started at the true PSFs, a fit
+drifts to sharper PSFs with a lower loss than the truth.
+
+On the six synthetic D/r0 = 5 scenes (as above) the object error is 0.130 with ``object: eliminated`` and 0.108 with
+the prior as well (lower in 6 of 6), against 0.110 for the KL patch model of ``examples/spot_8542/kl.yaml``. With
+``object: joint`` the prior does not help (0.148 with and without it, measured before the window was moved after the
+blur). The example ``examples/spot_sv_8542/spot_8542_nmf_sv_eliminated.py`` (configuration ``nmf_sv_eliminated.yaml``)
+uses the eliminated object and the prior.
+
 Output
 ------
 
