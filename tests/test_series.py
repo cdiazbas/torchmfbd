@@ -159,15 +159,15 @@ def test_band_mix_takes_each_band_from_its_side():
 
 
 def test_hybrid_changes_only_the_flagged_steps():
-    usual = _drifting(bad=(3,))
-    anchored = _drifting(bad=(), seed=0) * 2.0                   # sharp, and not divided by its mean
+    usual = _drifting(bad=(3,)) * 3.0                            # a level of its own
+    anchored = _drifting(bad=(), seed=0) * 2.0                   # sharp, at another level
     flags = np.array([0, 0, 0, 1, 0, 0, 0], bool)
     good = [0, 1, 2, 4, 5, 6]
     wb = series.hybrid(usual, anchored, flags, good)
     assert np.array_equal(wb[~flags], usual[~flags].astype(np.float64))
-    assert np.allclose(wb[3], anchored[3] / anchored[3].mean())
+    assert np.allclose(wb[3], anchored[3] / anchored[3].mean() * usual[3].mean())   # the usual step's level
     nb = series.hybrid(usual, anchored, flags, good, cutoff=1.0)
     assert np.array_equal(nb[~flags], usual[~flags].astype(np.float64))
     blend = series.blend_anchors(anchored, good)[0][3]
-    assert np.allclose(nb[3], series.band_mix(anchored[3] / anchored[3].mean(), blend, 1.0))
+    assert np.allclose(nb[3], series.band_mix(anchored[3] / anchored[3].mean(), blend, 1.0) * usual[3].mean())
     assert np.array_equal(series.hybrid(usual, anchored, np.zeros(7, bool), good), usual.astype(np.float64))

@@ -389,8 +389,9 @@ def hybrid(usual, anchored, flags, good, cutoff=None, table=BAND_MIX, radius=12,
     The series as kept: the usual restoration at the unflagged steps, the anchored one at the flagged steps.
 
     With a cutoff (the narrow band), a flagged step is band_mix of its anchored object with the blend of the anchored
-    objects of its good neighbours (blend_anchors); without one (the wide band), the anchored object as it is. An
-    unflagged step is the usual restoration, unchanged.
+    objects of its good neighbours (blend_anchors); without one (the wide band), the anchored object as it is; either
+    scaled to the mean of the usual restoration of that step, so the series keeps its level. An unflagged step is the
+    usual restoration, unchanged.
 
     The narrow band at the bad steps of CHROMIS 2026-05-09 (K core): the anchored object alone changed more from one step
     to the next than the good steps do (flicker 0.64 and 1.12 at 0.02-0.06 and 0.06-0.1 of the cutoff, good steps up to
@@ -401,8 +402,8 @@ def hybrid(usual, anchored, flags, good, cutoff=None, table=BAND_MIX, radius=12,
     Parameters
     ----------
     usual, anchored : np.ndarray
-        (n_t, ny, nx) the usual and the anchored restorations of one channel (one tuning), each step divided by its
-        mean. The anchored ones are needed at the flagged steps and, with a cutoff, at the good steps around them.
+        (n_t, ny, nx) the usual and the anchored restorations of one channel (one tuning). The anchored ones are
+        needed at the flagged steps and, with a cutoff, at the good steps around them.
     flags : array-like
         (n_t,) bool (flag_steps; for the narrow band, those of the wide band).
     good : list of int
@@ -427,7 +428,7 @@ def hybrid(usual, anchored, flags, good, cutoff=None, table=BAND_MIX, radius=12,
         blends = blend_anchors(B, good, radius=radius, smooth=smooth)[0]
     for t in np.flatnonzero(flags):
         o = B[t] / B[t].mean()
-        out[t] = o if cutoff is None else band_mix(o, blends[t], cutoff, table)
+        out[t] = (o if cutoff is None else band_mix(o, blends[t], cutoff, table)) * U[t].mean()
     return out
 
 
