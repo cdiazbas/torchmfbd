@@ -15,6 +15,9 @@ it, which enters the fit as one more frame seen through the diffraction PSF (Dec
 6. anchor_gate, anchor_weights: the anchor counts as M = 30 frames where it is at least as sharp as the step's own
    usual restoration (amplitude ratio g >= 0.88 at 0.1-0.3 of the cutoff), and not at all where it is not.
 7. restore_series: windows of consecutive steps (plan_time_windows) fitted with the time term and the anchors.
+8. departure, flag_steps, hybrid: keep the usual restoration where a step is as close to its neighbours as the good steps
+   are, and the anchored one where it is not; in the narrow band mixed per band with the blend of its neighbours
+   (band_mix), on the flags of the wide band.
 
 Measured on the CHROMIS 2026-05-09 wide-band series (2026-12-05/06; 25 tiles of 512 px, 50 steps at 4.58 s, 55 of 165
 frames per step, T4): on a tile with a sunspot the worst steps went from contrast 0.137 (usual fit) to 0.203 (step 44),
@@ -28,7 +31,7 @@ import torch
 from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, label
 
 __all__ = ['fill_dead_pixels', 'select_frames', 'good_steps', 'blend_anchors', 'anchor_gate', 'anchor_weights',
-           'cutoff_frequency', 'restore_series']
+           'cutoff_frequency', 'restore_series', 'departure', 'flag_steps', 'band_mix', 'hybrid', 'BAND_MIX']
 
 
 def fill_dead_pixels(frames, dilate=2, sigma=6.0, margin=24, zero=1e-6):
@@ -235,6 +238,187 @@ def anchor_weights(g, threshold=0.88, weight=30.0):
     """
     g = np.asarray(g, dtype=np.float64)
     return np.where(g >= threshold, weight, 0.0)
+
+
+BAND_MIX = ((0.0, 0.06, 0.0), (0.06, 0.1, 0.6), (0.1, 0.15, 0.4), (0.15, 0.2, 0.4), (0.2, 0.3, 0.8))
+"""Weight of the step's own object per band (from, to, weight; bands in units of the cutoff, 1 above the last). Chosen
+on the K core of CHROMIS 2026-05-09 (tile 1_1, steps 43-46, 2026-12-07) as the weights that best predicted held-out
+frames, on the tunings they were chosen on; on other tunings the table predicted no better than the frames alone. What it
+buys is coherence in time (hybrid): the largest scales come from the blend alone."""
+
+
+def _rho(shape, cutoff):
+    fy, fx = np.fft.fftfreq(shape[0]), np.fft.fftfreq(shape[1])
+    return np.hypot(*np.meshgrid(fy, fx, indexing="ij")) / cutoff
+
+
+def _band_power(x, rho, window, band):
+    x = np.asarray(x, np.float64)
+    p = np.abs(np.fft.fft2((x / x.mean() - 1.0) * window)) ** 2
+    return float(p[(rho >= band[0]) & (rho < band[1])].mean())
+
+
+def departure(images, good, cutoff, band=(0.02, 0.06), radius=12, smooth=2.0):
+    """
+    How far each step departs from the blend of its good neighbours at the largest scales.
+
+    d = P(image - blend) / P(blend), P the mean power of the image divided by its mean, Hann-windowed, over `band` (in
+    units of the cutoff), and the blend that of blend_anchors from the nearest good steps before and after the step
+    (never the step itself, also for a good one). A step with a good step on one side only is not judged (nan): its
+    blend is a step moved by nothing, and the motion alone would flag it.
+
+    At the bad steps of CHROMIS 2026-05-09 every channel keeps a fraction of the large-scale power of the blend (WB
+    and K core 0.27 and 0.21 against 1.01 and 0.99 at good steps, tile 1_1, 2026-12-07), the seeing of the burst more
+    than the fit: this is the yardstick the anchored products are switched on by (flag_steps).
+
+    Parameters
+    ----------
+    images : np.ndarray
+        (n_t, ny, nx), the restorations of the series (the usual fit for the wide band).
+    good : list of int
+        Steps the blends are built from (good_steps, or a seeing proxy).
+    cutoff : float
+        Diffraction cutoff in cycles per pixel (cutoff_frequency).
+    band : (float, float)
+        Band in units of the cutoff.
+    radius, smooth : float
+        As blend_anchors.
+
+    Returns
+    -------
+    np.ndarray
+        (n_t,) d of each step, nan where the step has a good step on one side only.
+    """
+    U = np.asarray(images, dtype=np.float64)
+    good = sorted(int(g) for g in good)
+    rho = _rho(U.shape[1:], cutoff)
+    window = np.outer(np.hanning(U.shape[1]), np.hanning(U.shape[2]))
+    blends, info = blend_anchors(U, good, radius=radius, smooth=smooth)
+    d = np.full(U.shape[0], np.nan)
+    for t in range(U.shape[0]):
+        if info["one_sided"][t]:
+            continue
+        b = np.asarray(blends[t], np.float64)
+        d[t] = _band_power(U[t] / U[t].mean() - b + 1.0, rho, window, band) / _band_power(b, rho, window, band)
+    return d
+
+
+def flag_steps(d, good, threshold=None, q=95.0):
+    """
+    The steps that depart from their neighbours more than the good steps do from theirs.
+
+    The threshold is the q-th percentile of d over the good steps unless given, so about 100 - q % of the good steps
+    of the series it is taken from are flagged by construction (one of four in the tests). On the wide band of tile 1_1
+    the 95th percentile of its 37 good steps (0.0454) flagged 10 of its 11 bad steps, and on three other tiles (plage,
+    umbra, quiet Sun; steps 40-49) 4 of 4 bad and 0 of 5 good, with the threshold of tile 1_1 (2026-12-07/08).
+
+    Flag the narrow band by the wide band's step (the flags of the wide band for every tuning): flagged tuning by tuning
+    with its own d, the first tunings of a step whose seeing improved during the scan and the last ones of a step whose
+    seeing degraded were missed (32-34 of 44 bad tunings), and kept a visible dip in contrast; by the wide-band step all
+    44 were flagged, none of 55 good, and the flicker of the bad steps fell within that of the good ones (2026-12-08).
+
+    Parameters
+    ----------
+    d : array-like
+        (n_t,) departure of each step (nan: not judged, never flagged).
+    good : list of int
+        The good steps the threshold is taken from.
+    threshold : float, optional
+        Fixed threshold, e.g. one calibrated on another tile of the same data set.
+    q : float
+        Percentile of d over the good steps.
+
+    Returns
+    -------
+    flags : np.ndarray
+        (n_t,) bool.
+    threshold : float
+        The threshold used.
+    """
+    d = np.asarray(d, dtype=np.float64)
+    if threshold is None:
+        dg = d[[int(g) for g in good]]
+        dg = dg[np.isfinite(dg)]
+        if dg.size == 0:
+            raise ValueError("flag_steps: no good step with a finite departure to take the threshold from")
+        threshold = float(np.percentile(dg, q))
+    return np.where(np.isfinite(d), d, -np.inf) > threshold, float(threshold)
+
+
+def band_mix(image, reference, cutoff, table=BAND_MIX):
+    """
+    The image at the scales where it is trusted, the reference elsewhere: per band of the table, weight w of the
+    image's Fourier transform and 1 - w of the reference's (w = 1 above the last band).
+
+    Parameters
+    ----------
+    image, reference : np.ndarray
+        (ny, nx), each divided by its mean.
+    cutoff : float
+        Diffraction cutoff in cycles per pixel.
+    table : sequence of (float, float, float)
+        (from, to, weight of the image), bands in units of the cutoff (BAND_MIX).
+
+    Returns
+    -------
+    np.ndarray
+        (ny, nx).
+    """
+    image, reference = np.asarray(image, np.float64), np.asarray(reference, np.float64)
+    if image.shape != reference.shape:
+        raise ValueError(f"band_mix: image {image.shape} and reference {reference.shape} differ")
+    rho = _rho(image.shape, cutoff)
+    w = np.ones(image.shape)
+    for a, b, wt in table:
+        w[(rho >= a) & (rho < b)] = wt
+    return np.real(np.fft.ifft2(w * np.fft.fft2(image) + (1.0 - w) * np.fft.fft2(reference)))
+
+
+def hybrid(usual, anchored, flags, good, cutoff=None, table=BAND_MIX, radius=12, smooth=2.0):
+    """
+    The series as kept: the usual restoration at the unflagged steps, the anchored one at the flagged steps.
+
+    With a cutoff (the narrow band), a flagged step is band_mix of its anchored object with the blend of the anchored
+    objects of its good neighbours (blend_anchors); without one (the wide band), the anchored object as it is. An
+    unflagged step is the usual restoration, unchanged.
+
+    The narrow band at the bad steps of CHROMIS 2026-05-09 (K core): the anchored object alone changed more from one step
+    to the next than the good steps do (flicker 0.64 and 1.12 at 0.02-0.06 and 0.06-0.1 of the cutoff, good steps up to
+    0.31 and 0.75), the mix with the blend did not (0.008, 0.254); contrast of steps 43-46 0.300-0.315, against 0.237-0.277
+    usual and 0.343 at step 40 (tile 1_1, 2026-12-07). Over four tiles (sunspot, plage, umbra, quiet Sun) the good steps
+    were unchanged and the bad ones moved towards their neighbours (2026-12-08).
+
+    Parameters
+    ----------
+    usual, anchored : np.ndarray
+        (n_t, ny, nx) the usual and the anchored restorations of one channel (one tuning), each step divided by its
+        mean. The anchored ones are needed at the flagged steps and, with a cutoff, at the good steps around them.
+    flags : array-like
+        (n_t,) bool (flag_steps; for the narrow band, those of the wide band).
+    good : list of int
+        Good steps for the blend.
+    cutoff : float, optional
+        Diffraction cutoff in cycles per pixel; None: no mix (wide band).
+    table, radius, smooth :
+        As band_mix and blend_anchors.
+
+    Returns
+    -------
+    np.ndarray
+        (n_t, ny, nx) float64.
+    """
+    U = np.asarray(usual, dtype=np.float64)
+    out = U.copy()
+    flags = np.asarray(flags, dtype=bool)
+    if not flags.any():
+        return out
+    B = np.asarray(anchored, dtype=np.float64)
+    if cutoff is not None:
+        blends = blend_anchors(B, good, radius=radius, smooth=smooth)[0]
+    for t in np.flatnonzero(flags):
+        o = B[t] / B[t].mean()
+        out[t] = o if cutoff is None else band_mix(o, blends[t], cutoff, table)
+    return out
 
 
 def restore_series(frames, config, anchors, weights, plan=None, patch=128, stride=64, unpatchify_apodization=6,

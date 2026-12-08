@@ -277,6 +277,21 @@ the library's configuration and LBFGS 10 (November 2026).
   one good step warped onto the bad step's own soft restoration (10 px rms of flow) tore the granulation and was worse
   than no anchor. ``examples/spot_8542_anchor`` runs the whole chain.
 
+* **Keep the anchored restoration only where a step needs it** (``series.departure``, ``flag_steps``, ``hybrid``). At
+  the bad steps every channel keeps a fraction of the large-scale power of its neighbours (wide band and K core 0.27
+  and 0.21 of the blend, against 1.01 and 0.99 at good steps), so a step is flagged when it departs from the blend of
+  its good neighbours at 0.02-0.06 of the cutoff more than 95 % of the good steps do; the others keep the usual fit,
+  unchanged. On the CHROMIS 2026-05-09 series, with the threshold of a sunspot tile (0.0454, 10 of its 11 bad steps
+  flagged), the wide band of three other tiles (plage, umbra, quiet Sun) flagged every bad step of 43-46 and no good
+  one, and in plage and quiet Sun their contrast rose from 0.046-0.066 to 0.080-0.094.
+  The narrow band is flagged by the wide band's step: flagged tuning by tuning, a step whose seeing changed during its
+  scan kept its best tunings unflagged (32-34 of 44 bad tunings flagged) and a dip in contrast; by the wide band's
+  step all 44 were flagged and none of the 55 good ones, on each of the three tiles. At a flagged step the
+  narrow band is restored with the PSFs of the anchored wide band and mixed per band with the blend of its neighbours
+  (``band_mix``). On the sunspot tile, without the mix the bad steps flickered from one step to the next (0.64 at 0.02-0.06 of the cutoff,
+  good steps up to 0.31), with it they did not (0.008); the K core of steps 43-46 went from 0.237-0.277 to
+  0.300-0.315, next to 0.343 at step 40.
+
 
 Judging a result without a truth
 --------------------------------

@@ -3,7 +3,8 @@
 The same functions reproduce, bit for bit, the anchors, gate and weights of the anchored series restored on 2026-12-05
 (checked on the CHROMIS data, which this suite does not have). Here: a dead cluster is filled and nothing
 else moves; the sharpest frames are chosen; the anchor of a step between two good steps of a moving pattern sits where
-the pattern was at that time; the gate is 1 for an anchor equal to the step and above 1 for a sharper one."""
+the pattern was at that time; the gate is 1 for an anchor equal to the step and above 1 for a sharper one; a step that
+lost contrast departs from the blend of its neighbours and is the one flagged; the hybrid changes the flagged steps only."""
 import copy
 from pathlib import Path
 
@@ -117,3 +118,53 @@ def test_restore_series_runs_the_windows_with_anchors(monkeypatch):
     assert np.isfinite(out["objects"][0]).all()
     with pytest.raises(ValueError, match="anchors of shape"):
         series.restore_series(frames, cfg, anchors[:, :10], np.ones(T), plan=plan, patch=patch, stride=16)
+
+
+def _drifting(n_t=7, n=128, bad=(3,), seed=0):
+    base = _scene(n=n + 2 * n_t, seed=seed)
+    imgs = np.stack([base[n_t:n_t + n, n_t + t:n_t + t + n] for t in range(n_t)])   # 1 px per step
+    for t in bad:                                                                    # a bad step keeps 30 % of the contrast
+        imgs[t] = 1.0 + 0.3 * (imgs[t] - 1.0)
+    return imgs
+
+
+def test_departure_flags_the_soft_step_only():
+    imgs = _drifting()
+    good = [0, 1, 2, 4, 5, 6]
+    d = series.departure(imgs, good, cutoff=1.0)
+    assert np.isnan(d[0]) and np.isnan(d[6])                 # one good neighbour only: not judged
+    assert d[3] > 0.3 and np.nanmax(d[[1, 2, 4, 5]]) < 0.05  # (1 - 0.3)^2 = 0.49 against the motion's residual
+    flags, thr = series.flag_steps(d, good)                  # the 95th percentile of 4 good steps: the worst one is above
+    assert flags[3] and flags[[1, 2, 4, 5]].sum() == 1 and not flags[[0, 6]].any()
+    assert thr == pytest.approx(np.percentile(d[[1, 2, 4, 5]], 95))
+    assert series.flag_steps(d, good, threshold=0.1)[0].tolist() == [False, False, False, True, False, False, False]
+    assert series.flag_steps(d, good, threshold=1.0)[0].sum() == 0
+    with pytest.raises(ValueError):
+        series.flag_steps(d, [0, 6])
+
+
+def test_band_mix_takes_each_band_from_its_side():
+    a, b = _scene(seed=3), _scene(seed=4)
+    assert np.allclose(series.band_mix(a, b, 0.5, table=()), a)
+    assert np.allclose(series.band_mix(a, b, 0.5, table=((0.0, 10.0, 0.0),)), b)
+    m = series.band_mix(a, b, 0.5, table=((0.0, 0.2, 0.0),))     # below 0.1 c/px from b, above from a
+    rho = np.hypot(*np.meshgrid(np.fft.fftfreq(96), np.fft.fftfreq(96), indexing="ij")) / 0.5
+    F, Fa, Fb = np.fft.fft2(m), np.fft.fft2(a), np.fft.fft2(b)
+    assert np.allclose(F[rho < 0.2], Fb[rho < 0.2]) and np.allclose(F[rho >= 0.2], Fa[rho >= 0.2])
+    with pytest.raises(ValueError):
+        series.band_mix(a, b[:-1], 0.5)
+
+
+def test_hybrid_changes_only_the_flagged_steps():
+    usual = _drifting(bad=(3,))
+    anchored = _drifting(bad=(), seed=0) * 2.0                   # sharp, and not divided by its mean
+    flags = np.array([0, 0, 0, 1, 0, 0, 0], bool)
+    good = [0, 1, 2, 4, 5, 6]
+    wb = series.hybrid(usual, anchored, flags, good)
+    assert np.array_equal(wb[~flags], usual[~flags].astype(np.float64))
+    assert np.allclose(wb[3], anchored[3] / anchored[3].mean())
+    nb = series.hybrid(usual, anchored, flags, good, cutoff=1.0)
+    assert np.array_equal(nb[~flags], usual[~flags].astype(np.float64))
+    blend = series.blend_anchors(anchored, good)[0][3]
+    assert np.allclose(nb[3], series.band_mix(anchored[3] / anchored[3].mean(), blend, 1.0))
+    assert np.array_equal(series.hybrid(usual, anchored, np.zeros(7, bool), good), usual.astype(np.float64))
