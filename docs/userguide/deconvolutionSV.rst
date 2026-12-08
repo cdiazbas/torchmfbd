@@ -178,8 +178,12 @@ optimizer sees only the PSF parameters, so ``lr_obj`` is not used. The options a
 The conjugate gradients need a quadratic, so the object regularizations of the ``regularization`` block are not used
 with ``eliminated`` (a warning says so). On the six synthetic D/r0 = 5 scenes of the benchmarks (12 frames, 256 px,
 150 iterations, nmf_sv.yaml otherwise) the object error, rms(restored - truth) / std(truth) through a hard mask at
-0.75 of the cutoff, is 0.148 with ``joint`` and 0.137 with ``eliminated`` (lower in 5 of the 6 scenes), at about
-the same cost (100 s per scene on a Tesla T4).
+0.75 of the cutoff, is 0.134 with ``joint`` and 0.130 with ``eliminated``, at about the same cost (100 s per scene
+on a Tesla T4).
+
+The synthetic frames are prepared as the observed ones: the frames are apodized after the seeing has blurred them
+(the mean, or the plane with ``images.remove_gradient_apodization``, taken out, then the window), so the model blurs the
+object and applies the window to the result. The object itself is not apodized, and is returned without the window.
 
 Output
 ------

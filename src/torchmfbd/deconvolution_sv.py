@@ -195,30 +195,24 @@ class DeconvolutionSV(Deconvolution):
 
     def fft_filter_image(self, obj, mask_diffraction):
         """
-        Filter the object in Fourier space
-        It simply multiplies the FFT of the object (properly apodized) by the Fourier filter
-        and returns the inverse FFT of the result. This can be used to avoid structures above
-        the diffraction limit.
+        Filter the object in Fourier space: the FFT of the object times the Fourier filter, transformed back. This
+        removes the structures above the cutoff of the filter. The object is not apodized: the window belongs to the
+        frames, after the blur (see prepare_synthetic).
         """
-        
-        # Apodize the object
-        
-        mean_val = torch.mean(obj, dim=(-1, -2), keepdims=True)
-        obj1 = obj - mean_val        
-        obj2 = obj1 * self.window[None, :, :]
-        obj3 = obj2 + mean_val
+        return torch.fft.ifft2(torch.fft.fft2(obj) * mask_diffraction[None, ...]).real
 
-        del obj1, obj2
+    def prepare_synthetic(self, syn):
+        """
+        The synthetic frames prepared as util.apodize prepared the observed ones, after the blur: with
+        images.remove_gradient_apodization the plane was subtracted from the frames and the model frames, made from an
+        object without that plane, are only multiplied by the window; otherwise the mean is taken out, the window
+        applied and the mean put back.
+        """
+        if self.remove_gradient_apodization:
+            return syn * self.window
+        mn = torch.mean(syn, dim=(-1, -2), keepdim=True)
+        return (syn - mn) * self.window + mn
 
-        # Apply the mask
-        objf1 = torch.fft.fft2(obj3)        
-        objf2 = objf1 * mask_diffraction[None, ...]
-        obj = torch.fft.ifft2(objf2).real
-
-        del objf1, objf2
-
-        return obj
-    
     def compute_syn(self, ns, nf, obj_filtered, tiptilt, modes, infer_tiptilt, infer_modes, i_o):
         """
         Compute the synthetic image based on the inferred object, tip-tilt, and modes.
@@ -265,14 +259,9 @@ class DeconvolutionSV(Deconvolution):
             else:
                 modes_unitarea = modes
             
-            # Optimization: Apply apodization window to the object ONCE before mode expansion
-            # This is equivalent to applying it per-mode but much faster
-            mn = torch.mean(obj_tt, dim=(-1, -2), keepdims=True)
-            obj_tt_apod = (obj_tt - mn) * self.window[None, None, None, :, :] + mn
-            
-            # Compute the product of the apodized object and the modes
+            # Compute the product of the object and the modes (the window comes after the blur, in prepare_synthetic)
             # shape: (ns, nf, 1, n_modes, nx, ny) * (ns, 1, nf, n_modes, nx, ny) -> 6D
-            obj_tt_expanded = obj_tt_apod[:, :, :, None, :, :] * modes_unitarea[:, None, :, :, :, :]
+            obj_tt_expanded = obj_tt[:, :, :, None, :, :] * modes_unitarea[:, None, :, :, :, :]
             
             # Compute convolution of current object with the PSF modes using rfft2
             obj_tt_modes_fft = torch.fft.rfft2(obj_tt_expanded)
@@ -288,21 +277,21 @@ class DeconvolutionSV(Deconvolution):
             # In the case of the PCA basis, we need to normalize by the
             # convolution of the modes with the PCA basis
             if self.psf_model.lower() == 'pca':
-                mn = torch.mean(modes, dim=(-1, -2), keepdims=True)
-                modes_norm = (modes - mn) * self.window[None, None, None, :, :] + mn
-                
                 # Compute convolution using rfft2, summing in Fourier domain using einsum
-                modes_norm_fft = torch.fft.rfft2(modes_norm)
+                modes_norm_fft = torch.fft.rfft2(modes)
                 norm_ft = torch.einsum('b...mxy, mxy -> b...xy', modes_norm_fft, self.psf_modes_fft)
                 norm = torch.fft.irfft2(norm_ft, s=(self.npix, self.npix))
                 
                 syn = syn / norm
 
-                del norm, norm_ft, modes_norm_fft, modes_norm
+                del norm, norm_ft, modes_norm_fft
 
         else:
             syn = obj_tt
             modes_unitarea = None
+
+        # The frames were apodized after the seeing blurred them: the synthetic frames are prepared the same way
+        syn = self.prepare_synthetic(syn)
         
         return syn[:, 0, ...], tiptilt, modes_unitarea
 
