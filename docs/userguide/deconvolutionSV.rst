@@ -156,6 +156,31 @@ The deconvolution is carried out by calling the ``deconvolve`` method. The metho
 * ``n_iterations``: The number of iterations to carry out.
 * ``batch_size``: The batch size to use when dealing with the bursts.
 
+The object: fitted or eliminated
+--------------------------------
+
+By default the object is one more variable of the fit, updated by the optimizer together with the tip-tilt and the
+modes (``optimization.object: joint``). With ``optimization.object: eliminated`` it is not a variable: for the current
+PSFs the synthetic frames are linear in the object, so the weighted MSE plus a Wiener prior is a quadratic in the object,
+and its minimum is solved at every step by conjugate gradients. The tip-tilt and the modes then move along the gradient
+of this profile loss, which at the solved object is the gradient of the loss with the object held fixed (Danskin). The
+optimizer sees only the PSF parameters, so ``lr_obj`` is not used. The options are:
+
+* ``object`` : ``joint`` (the default) or ``eliminated``.
+* ``object_prior_scale`` : scale ``c`` of the Wiener prior ``c n^2 sigma^2 / P(f)``, with ``sigma^2`` the mean noise
+  variance of the burst and ``P(f)`` the azimuthal mean of the power of its mean frame (default 1). ``P(f)`` is the
+  power of the object times the mean MTF squared, so the prior is on the strong side at high frequencies.
+* ``object_cg_tol`` : the conjugate gradients stop when the residual is this fraction of the right-hand side (default 1e-3).
+* ``object_cg_maxiter`` : at most this many conjugate-gradient iterations per step (default 60). The preconditioner is
+  the circulant approximation of the normal operator, probed again every 10 steps; with it a step takes 1 to 2
+  iterations once the fit has settled.
+
+The conjugate gradients need a quadratic, so the object regularizations of the ``regularization`` block are not used
+with ``eliminated`` (a warning says so). On the six synthetic D/r0 = 5 scenes of the benchmarks (12 frames, 256 px,
+150 iterations, nmf_sv.yaml otherwise) the object error, rms(restored - truth) / std(truth) through a hard mask at
+0.75 of the cutoff, is 0.148 with ``joint`` and 0.137 with ``eliminated`` (lower in 5 of the 6 scenes), at about
+the same cost (100 s per scene on a Tesla T4).
+
 Output
 ------
 
