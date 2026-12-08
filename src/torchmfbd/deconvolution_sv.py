@@ -160,7 +160,9 @@ class DeconvolutionSV(Deconvolution):
         self.object_mode = str(self.config['optimization'].get('object', 'joint')).lower()
         if self.object_mode not in ('joint', 'eliminated'):
             raise ValueError(f"optimization.object must be joint or eliminated, got {self.object_mode}")
-        self.object_prior_scale = float(self.config['optimization'].get('object_prior_scale', 1.0))
+        # P(f) of the Wiener prior is the power of the blurred mean frame, the object's times the mean MTF^2, so the
+        # prior is too strong at high frequencies by that factor: 0.03 keeps the small scales without letting noise in
+        self.object_prior_scale = float(self.config['optimization'].get('object_prior_scale', 0.03))
         self.object_cg_tol = float(self.config['optimization'].get('object_cg_tol', 1e-3))
         self.object_cg_maxiter = int(self.config['optimization'].get('object_cg_maxiter', 60))
         if self.object_prior_scale < 0 or self.object_cg_tol <= 0 or self.object_cg_maxiter < 1:

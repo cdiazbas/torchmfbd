@@ -27,7 +27,7 @@ optimization:
     lr_modes : 0.08
     lr_tt : 0.003
     object : eliminated             # the object solved at every step (conjugate gradients, Wiener prior), not fitted
-    object_prior_scale : 1.0
+    object_prior_scale : 0.03       # the object's Wiener prior, scaled (1 smooths the small scales away, 0 lets the noise in)
     object_cg_tol : 0.001
     object_cg_maxiter : 60
 

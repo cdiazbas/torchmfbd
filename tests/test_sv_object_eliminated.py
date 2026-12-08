@@ -86,6 +86,15 @@ def test_unknown_object_mode_raises(basis_file):
         torchmfbd.DeconvolutionSV(config(basis_file, 'marginal'))
 
 
+def test_object_prior_scale_default(basis_file):
+    """The scale of the eliminated object's Wiener prior defaults to 0.03: P(f) comes from the blurred mean frame, so
+    1 is too strong by the mean MTF^2 and smooths the small scales away."""
+    assert torchmfbd.DeconvolutionSV(config(basis_file, 'eliminated')).object_prior_scale == 0.03
+    cfg = config(basis_file, 'eliminated')
+    cfg['optimization']['object_prior_scale'] = 0.1
+    assert torchmfbd.DeconvolutionSV(cfg).object_prior_scale == 0.1
+
+
 def test_joint_is_the_default(basis_file):
     """Without the key the fit is object = joint, bit for bit."""
     a = run(config(basis_file))
