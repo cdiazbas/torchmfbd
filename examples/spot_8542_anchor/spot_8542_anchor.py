@@ -8,8 +8,12 @@ The wide-band and narrow-band objects are fitted together, so the narrow band ge
 2. The good steps (usual contrast above the median), one anchor per step blended from them, its gate and weight.
 3. The series in windows of 5 steps with the time term and the anchors (restore_series), and, for comparison, the same
    with every anchor weight 0 (the time term alone).
+4. The series as kept (departure, flag_steps, hybrid): the usual fit at every step that departs from the blend of its
+   good neighbours no more than the good steps do, the anchored one where it departs more; the narrow band on the flags
+   of the wide band, mixed per band with the blend of its neighbours.
 
-Writes reconstruction_anchor.h5 (objects of both runs and the usual fit, anchors, weights) and anchor_contrast.png.
+Writes reconstruction_anchor.h5 (objects of both runs, the usual fit and the kept series, anchors, weights, departures,
+flags) and anchor_contrast.png.
 Needs sequence_8542_npix256_aligned.h5 in this folder, as spot_8542_time.
 
 Several GPUs, on one or several machines: with WORKDIR set to a folder every machine sees, the windows of both series
@@ -27,6 +31,14 @@ On a T4 (2026-12-06): the usual fit of the 49 steps 185 s, each series 16 window
 on all but steps 13 and 19. Mean wide-band contrast 0.124 (usual fit), 0.121 (time term), 0.137 (time term + anchors);
 the very bad step 16 0.097, 0.113 and 0.131; narrow band 0.236, 0.233 and 0.244. There is no truth here: a higher
 contrast does not tell sharpness from amplified noise, look at the maps of anchor_contrast.png.
+
+Step 4 on four T4 sharing the windows (2026-12-08; usual fit 52 s, each series 100 s): only step 16 is flagged (departure
+0.194 against a threshold of 0.0399; next 0.039, 0.038, 0.036 at steps 26, 17, 6). It takes the anchored restoration
+(wide band 0.097 -> 0.131, narrow band 0.204 -> 0.241), and the change from one step to the next around it falls from
+0.104 and 0.540 (0.02-0.06 and 0.06-0.1 of the cutoff, usual fit) to 0.012 and 0.030, against 0.007 and 0.018 between
+good steps. Every other step keeps the usual fit. On this sequence, unlike the CHROMIS one the rule was measured on, the
+time term with anchors also changes less from step to step at the good steps (0.005 and 0.007) and has more contrast
+there (0.140 against 0.130): which of the two series to keep is not settled without a truth.
 """
 import copy
 import os
@@ -104,9 +116,19 @@ if __name__ == '__main__':
         runs[name] = np.stack(res['objects'])                              # (2, T, 244, 244)
         print(f'{name}: {len(set(res["plan"]))} windows, {time.time() - t0:.0f} s')
 
+    # 4. The series as kept: the usual fit where a step departs from the blend of its good neighbours no more than the
+    # good steps do (95th percentile), the anchored one where it departs more; the good steps are never flagged. The
+    # narrow band follows the flags of the wide band and, where flagged, is mixed per band with the blend of its neighbours
+    cut = torchmfbd.cutoff_frequency(config)
+    dep = torchmfbd.departure(usual[0], good, cut)
+    flags, threshold = torchmfbd.flag_steps(dep, good, keep=good)
+    hybrid = np.stack([torchmfbd.hybrid(usual[0], runs['anchor'][0], flags, good),
+                       torchmfbd.hybrid(usual[1], runs['anchor'][1], flags, good, cutoff=cut)])
+    print(f'flagged {list(np.flatnonzero(flags))} (threshold {threshold:.4f}); the rest keep the usual fit')
+
     out = 'reconstruction_anchor.h5' if not workdir else f'reconstruction_anchor_{socket.gethostname()}_{os.getpid()}.h5'
     with h5py.File(out, 'w') as f:
-        for name, obj in (('usual', usual), *runs.items()):
+        for name, obj in (('usual', usual), *runs.items(), ('hybrid', hybrid)):
             for i in range(2):
                 f.create_dataset(f'{name}_obj_{i}', data=obj[i])
         f.create_dataset('anchor_0', data=anchors)
@@ -114,6 +136,8 @@ if __name__ == '__main__':
         f.create_dataset('anchor_gate', data=g)
         f.create_dataset('good_steps', data=np.array(good))
         f.create_dataset('plan', data=np.array(res['plan']))
+        f.create_dataset('departure', data=dep)
+        f.create_dataset('flags', data=flags)
 
     con = lambda a: a.std(axis=(-1, -2)) / a.mean(axis=(-1, -2))
     worst = int(np.argmin(contrast))
@@ -122,8 +146,10 @@ if __name__ == '__main__':
     for a in ax[0, :]:
         a.remove()
     top = fig.add_subplot(gs[0, :])
-    for name, obj, c in (('usual fit', usual, 'C7'), ('time term', runs['time'], 'C0'), ('time term + anchors', runs['anchor'], 'C3')):
+    for name, obj, c in (('usual fit', usual, 'C7'), ('time term', runs['time'], 'C0'), ('time term + anchors', runs['anchor'], 'C3'),
+                         ('kept (anchored where flagged)', hybrid, 'C2')):
         top.plot(con(obj[0]), color=c, label=f'{name}: wide band, mean contrast {con(obj[0]).mean():.3f}')
+    top.plot(np.flatnonzero(flags), con(hybrid[0])[flags], 'C2o', ms=3, label='flagged steps')
     top.plot(con(anchors), 'k:', label='anchor')
     top.set_xlabel('time step'); top.set_ylabel('contrast'); top.legend(fontsize=7)
     lo, hi = np.percentile(runs['anchor'][0, worst], [1, 99])
