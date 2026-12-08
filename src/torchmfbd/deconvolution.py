@@ -673,6 +673,8 @@ class Deconvolution(object):
         self.time_snr_threshold = SNR_RULE_DEFAULT_THRESHOLD
         self.time_snr_reference = 'window'
         self.time_snr_source = 'frames'
+        # The object's own prior in the time path (s2/s_u in the solve, |O|^2/s_u in the loss)
+        self.time_object_prior = False
         # Coupling of the wavefronts of neighbouring patches (needs set_neighbours); 0 unless a `coupling` entry sets it
         self.coupling_lambda = 0.0
         self.coupling_modes = 10
@@ -696,6 +698,11 @@ class Deconvolution(object):
                     raise ValueError(f"regularization.{k}.snr_threshold must be >= 0 (0 switches the SNR rule off), got {self.time_snr_threshold}")
                 if self.time_snr_reference not in ('window', 'fixed'):
                     raise ValueError(f"regularization.{k}.snr_reference must be 'window' or 'fixed', got '{self.time_snr_reference}'")
+                self.time_object_prior = v.get('object_prior', False)
+                if not isinstance(self.time_object_prior, bool):
+                    raise ValueError(f"regularization.{k}.object_prior must be true or false, got {self.time_object_prior!r}")
+                if self.time_object_prior and self.config['optimization'].get('filter_loss') != 'wiener_time':
+                    raise ValueError(f"regularization.{k}.object_prior needs filter_loss wiener_time")
                 if 'snr_threshold' in v and self.time_snr_threshold > 0 and self.config['optimization'].get('filter_loss') == 'wiener_time_contrast':
                     raise ValueError(f"regularization.{k}.snr_threshold needs filter_loss wiener_time: wiener_time_contrast already weights the links by the contrast")
 
@@ -2031,9 +2038,10 @@ class Deconvolution(object):
 
             if time_coupled:
                 # Spatial regularisation of the time solve: none for the scharmer filters and garrote (their gain
-                # selects the frequencies), s2/s_u for tophat, so that lambda_t -> 0 gives back each filter's estimate
+                # selects the frequencies), s2/s_u for tophat, so that lambda_t -> 0 gives back each filter's estimate;
+                # s2/s_u for every filter with the object prior of the `time` regularization (object_prior)
                 plane_shape = dict(size=otf[i].shape[-2:], dtype=otf[i].real.dtype, device=otf[i].device)
-                if self.image_filter[i] in ('scharmer', 'scharmer_binary', 'garrote'):
+                if self.image_filter[i] in ('scharmer', 'scharmer_binary', 'garrote') and not getattr(self, 'time_object_prior', False):
                     Reg_Space, lambda_s = torch.zeros(**plane_shape), 0.0
                 else:
                     reg = s2_term / s_u
@@ -2404,6 +2412,10 @@ class Deconvolution(object):
                                 
                 residual = frames_ft[i] - obj_ft[i][:, None, ...] * otf[i]
                 loss_data = 0.5 * torch.sum(residual * torch.conj(residual), dim=1) / s2_term
+                if getattr(self, 'time_object_prior', False):
+                    # The object's prior, as in the wiener loss: without it a step that its neighbours do not hold (no
+                    # anchor, a time weight that lets it change) is fitted with PSFs that over-sharpen it
+                    loss_data = loss_data + 0.5 * (obj_ft[i] * torch.conj(obj_ft[i])) / s_u
                 
                 loss_data *= self.mask_diffraction_th[i][None, :, :]
                                                 
