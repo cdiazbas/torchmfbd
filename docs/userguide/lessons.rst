@@ -310,6 +310,39 @@ the library's configuration and LBFGS 10 (November 2026).
   more power in band than beyond the cutoff, where the fit takes its noise level from; unwhitened, the joint fit of the
   bad step 44 passed 20200 times the usual fit's power at 0.4-0.7 of the cutoff, whitened 495 times.
 
+* **Weight the time term by how much the Sun changes, frequency by frequency** (``torchmfbd.change_spectrum``,
+  ``restore_series(change_spectrum=...)``). The time term is a Gaussian prior on the change between consecutive steps,
+  and its right weight is s2 / P_delta(f), with P_delta the power of that change: large at large scales, where the Sun
+  hardly changes, small where it changes as much as it has power. One weight for every frequency is far from it: on the
+  8542 example the configured one was 50-80 times what the change of its good steps calls for at 0.05-0.3 of the
+  cutoff and about right at 0.7, so the restored steps changed 3-6 times less than the usual fits and the good steps
+  lost 6-10 % of their amplitude there, far from bad steps as much as next to them. With the weight measured from the
+  usual fits of consecutive good steps (P_delta = 2 min((f / f0)^2, 1) P_O, f0 0.85 of the cutoff on that series) the
+  good steps kept 0.98-1.04 of their amplitude; on synthetic 16-step series with a truth the good steps next to bad
+  ones went from an object error of 0.213 / 0.209 to 0.196 / 0.199 and the bad steps stayed (0.240 / 0.243 against
+  0.242 / 0.243) (2026-12-08). Leaning the time term one way instead (a step leans on its neighbours in proportion to
+  their SNR over its own) hardly changed the 8542 example (good steps at 0.92-0.98 of their amplitude either way): the
+  pull on the good steps did not depend on whether they had bad neighbours.
+
+* **With that weight, give the time path the object's prior** (``regularization.time.object_prior``). A good step
+  without anchor is then free to change, and the time loss, which has no prior on the object, fits it with PSFs that
+  over-sharpen it: on CHROMIS 2026-05-09 tiles 4_1 and 1_2 the good steps 40 and 49 (no anchor: the gate drops it) rose
+  to 0.173 / 0.133 and 0.512 / 0.464 in contrast against 0.154 / 0.116 and 0.493 / 0.446 of their own usual fits; with
+  the prior 0.155 / 0.117 and 0.494 / 0.447, the bad steps 43-46 unchanged within 0.002 (0.075-0.092 and 0.381-0.411,
+  as high as the hybrid of the night-15 rule, 0.081-0.094 and 0.367-0.401). On the synthetic series it made the bad
+  steps slightly worse (0.242 -> 0.248): off by default.
+
+* **No anchor for a good step whose anchor comes from far away** (``series.drop_far_anchors``). At the end of a run of
+  good steps the blend comes from a step several steps back, and the Sun has changed by then: step 46 of the 8542
+  example, good between bad steps and anchored on step 41 alone, came out at 0.124 in contrast against 0.110 of its
+  usual fit; without that anchor 0.114, and nothing else changed (2026-12-08).
+
+* **Good steps are not all equal.** On CHROMIS 4_1 and 1_2 the best-seeing step (40, seeing proxy 28155 against 7893
+  and 6263 at its good neighbours) has 1.12 times the amplitude of the blend of its neighbours at 0.02-0.06 of the
+  cutoff and 1.2-1.6 times at 0.06-0.5; its neighbours 1.01-1.38. It departs from that blend in the raw frames as in
+  the restorations, so the neighbours are the incomplete ones. A prior centred on the blend pulls such a step down:
+  leave the good steps their own data.
+
 
 Judging a result without a truth
 --------------------------------
@@ -339,6 +372,13 @@ Tried and not adopted
   worse PSFs.
 * Weighting each frame by its own noise in the loss: the object gets worse (0.604 → 0.759 with Adam, 0.586 → 0.718
   with LBFGS; 32-pixel scenes with a different noise per frame, 5 scenes).
+* An anchor weighted per frequency by how far a good step is from the blend of its neighbours (s2 / P(step - blend),
+  the Bayesian weight of the blend as a prior): 0.02-0.2 frames at 0.02-0.3 of the cutoff, where one frame already
+  says more than the blend, and up to the cap beyond 0.5, where the restorations have no power. On the synthetic
+  series the bad steps got worse (0.242 -> 0.254, 0.243 -> 0.275), the same shape scaled to 30 frames at 0.1 of the
+  cutoff tied the anchor of weight 30 (0.212 / 0.211 against 0.209 / 0.211), and the anchor kept in the returned object
+  broke it (2.1-2.4 times the truth's amplitude at 0.5-0.7) (2026-12-08). The anchor of weight 30 works by selecting
+  the PSFs, not as a prior on the object.
 * A port of the ``scharmer`` filter to the GPU: the same masks, but slower (479 ms against 19 ms on an Apple GPU,
   30 patches) because its flood fill is sequential. ``garrote`` runs on the GPU and is up to 10 times faster than
   ``scharmer`` with many patches.
