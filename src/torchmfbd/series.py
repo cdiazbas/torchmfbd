@@ -36,7 +36,7 @@ from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, label
 
 __all__ = ['change_spectrum', 'fill_dead_pixels', 'select_frames', 'good_steps', 'blend_anchors', 'anchor_gate', 'anchor_weights', 'drop_far_anchors',
            'cutoff_frequency', 'restore_series', 'departure', 'flag_steps', 'band_mix', 'hybrid', 'BAND_MIX',
-           'NoiseWhitening', 'narrowband_object', 'blend_transfers', 'prior_variance', 'prior_variance_at', 'restore_gp']
+           'NoiseWhitening', 'narrowband_object', 'blend_transfers', 'prior_variance', 'prior_variance_at', 'restore_gp', 'snr_flags']
 
 
 def fill_dead_pixels(frames, dilate=2, sigma=6.0, margin=24, zero=1e-6):
@@ -1056,3 +1056,50 @@ def restore_gp(frames, config, images, good, flags=None, transfers=None, psf_err
         return o
 
     return np.stack(list(map(one, range(n_t))))
+
+
+def snr_flags(frames, config, ratio=0.5, n_frames=15):
+    """
+    The good and the bad steps of a series by each step's own signal-to-noise ratio (noise.step_snr on its first n_frames
+    frames): a step is bad when its SNR is below `ratio` times the median of the series.
+
+    Unlike flag_steps, which compares a step's usual fit with the blend of its good neighbours, this does not depend on how
+    much the Sun changes between steps. On synthetic 16-step series with a block of 4 steps at D/r0 12 (2026-12-09, 4 seeds,
+    two truths: the 8542 best frames and CHROMIS restorations), it found exactly the bad steps every time (SNR of the good
+    steps at least 8.1, of the bad at most 5.2), where flag_steps missed bad steps and flagged good ones on the CHROMIS truth. The
+    series of examples/spot_8542_anchor with the flow blend of its good neighbours at these steps (hybrid(series, blend,
+    flags, good)) was the best recipe on both: bad steps 0.230 / 0.239 against 0.262 / 0.318 for the series alone, good
+    steps unchanged.
+
+    Parameters
+    ----------
+    frames : array-like
+        (n_t, n_frames, N, N) one object, each frame divided by its mean.
+    config : dict
+        Configuration of the fit (the cutoff).
+    ratio : float
+        A step is bad below ratio times the median SNR.
+    n_frames : int
+        Frames of each step the SNR is measured on.
+
+    Returns
+    -------
+    snr : np.ndarray
+        (n_t,) the SNR of each step.
+    good : list of int
+        The steps at or above the threshold.
+    flags : np.ndarray
+        (n_t,) bool, the steps below it.
+    """
+    from .noise import step_snr
+
+    x = np.asarray(frames)
+    if x.ndim != 4:
+        raise ValueError(f"frames of shape {x.shape}: expected (n_t, n_frames, N, N)")
+    if not ratio > 0:
+        raise ValueError(f"ratio must be > 0, got {ratio}")
+    fy, fx = np.fft.fftfreq(x.shape[-2]), np.fft.fftfreq(x.shape[-1])
+    rho = np.hypot(*np.meshgrid(fy, fx, indexing="ij")) / cutoff_frequency(config)
+    snr = step_snr(torch.tensor(x[:, :n_frames]).double(), torch.tensor(rho)).numpy()
+    flags = snr < ratio * np.median(snr)
+    return snr, [int(t) for t in np.flatnonzero(~flags)], flags

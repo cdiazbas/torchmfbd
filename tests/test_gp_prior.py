@@ -131,3 +131,21 @@ def test_prior_variance_grows_with_the_gap():
     assert np.all(np.diff(tot) > 0)
     C, U = series.prior_variance_at(pv, 9)
     assert C.shape == (64, 64) and U.shape == (64, 64) and np.all(C > 0) and np.all(np.isfinite(C))
+
+
+def test_snr_flags_finds_the_noisy_steps():
+    # 6 steps of one field; steps 2 and 3 with 20 times the noise: they are the flags, the others the good steps
+    with open(HERE / "joint.yaml") as f:
+        cfg = yaml.safe_load(f)
+    g = np.random.default_rng(2)
+    n = 64
+    f_ = np.fft.fftfreq(n); k = np.hypot(*np.meshgrid(f_, f_, indexing="ij")); k[0, 0] = 1
+    obj = np.fft.ifft2(np.fft.fft2(g.standard_normal((n, n))) * k**-1.5).real
+    obj = 1 + 0.1 * obj / obj.std()
+    psf = np.zeros((n, n)); psf[0, 0] = 0.4; psf[0, 1] = psf[1, 0] = psf[0, -1] = psf[-1, 0] = 0.15
+    img = np.fft.ifft2(np.fft.fft2(obj) * np.fft.fft2(psf)).real
+    frames = np.stack([np.stack([img + (0.2 if t in (2, 3) else 0.01) * g.standard_normal((n, n)) for _ in range(5)]) for t in range(6)])
+    snr, good, flags = series.snr_flags(frames, cfg)
+    assert list(np.flatnonzero(flags)) == [2, 3] and good == [0, 1, 4, 5]
+    with pytest.raises(ValueError, match="expected"):
+        series.snr_flags(frames[0], cfg)
