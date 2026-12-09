@@ -350,7 +350,9 @@ the library's configuration and LBFGS 10 (November 2026).
   SNR (``noise.step_snr``) is below half the median gave the bad steps 0.222 / 0.230 / 0.239 against 0.246 / 0.262 / 0.318
   for the series alone (single steps / block, 8542 truth / block, CHROMIS truth), the good steps unchanged. On the blocks
   the SNR found exactly the bad steps in every seed; ``flag_steps``, which compares a step with the blend of its
-  neighbours, found the single ones but missed bad steps and flagged good ones on the CHROMIS truth. With
+  neighbours, found the single ones but missed bad steps and flagged good ones on the CHROMIS truth. On real data half the median flags too
+  much (the 8542 example: 6, 16, 17, 45, 47, 48, where only 16 is clearly bad; CHROMIS 4_1 and 1_2: 47 besides 43-46); 0.2-0.3
+  of the median matches the seeing proxy there, but on a synthetic block of 6 bad steps 0.2 missed one (the median falls). With
   fitted PSFs the burst of a bad step adds nothing the blend does not carry: the PSFs of a step at D/r0 12 are fitted 1.3-1.9
   times too strong in MTF. Whether the burst would add something when the Sun changes faster between steps than on these
   truths is not measured.

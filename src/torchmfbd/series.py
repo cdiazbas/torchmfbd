@@ -1069,7 +1069,9 @@ def snr_flags(frames, config, ratio=0.5, n_frames=15):
     steps at least 8.1, of the bad at most 5.2), where flag_steps missed bad steps and flagged good ones on the CHROMIS truth. The
     series of examples/spot_8542_anchor with the flow blend of its good neighbours at these steps (hybrid(series, blend,
     flags, good)) was the best recipe on both: bad steps 0.230 / 0.239 against 0.262 / 0.318 for the series alone, good
-    steps unchanged.
+    steps unchanged. On real data `ratio` 0.5 flags too much: on the 8542 example steps 6, 16, 17, 45, 47 and 48 (median SNR
+    295; only 16, at 4.2, is clearly bad), on CHROMIS 4_1 and 1_2 also step 47, which the seeing proxy calls good; 0.2-0.3 matched
+    the seeing proxy there, but missed a bad step of a synthetic block of 6, where the median falls.
 
     Parameters
     ----------
