@@ -445,4 +445,8 @@ follows the variation of the PSF inside the patch.
   floor. ``lambda`` 30 is kept at every noise level.
 * ``DeconvolutionSV`` (a PSF that varies across the field) with ``examples/spot_sv_8542/nmf_sv.yaml`` as it is: 18 to
   38 % worse than the example on the anisoplanatic real crops, and 4 to 5 times slower at 150 iterations. It is not
-  tuned (its own loss, Adam, the object as a free variable); this is a starting point, not a verdict.
+  tuned (its own loss, Adam, the object as a free variable); this is a starting point, not a verdict. That speed was
+  measured before its grid of modes was interpolated with two matrix products and its object warped with integer
+  shifts: ``examples/spot_sv_8542`` now takes 17 s for 150 iterations instead of 36 s (``ngrid_modes`` 8) or 129 s
+  (``ngrid_modes`` 2) on a V100S, with the same objects within the run-to-run spread it had, and two fits are equal
+  bit for bit.

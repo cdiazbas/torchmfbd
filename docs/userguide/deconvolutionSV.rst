@@ -156,6 +156,59 @@ The deconvolution is carried out by calling the ``deconvolve`` method. The metho
 * ``n_iterations``: The number of iterations to carry out.
 * ``batch_size``: The batch size to use when dealing with the bursts.
 
+The object: fitted or eliminated
+--------------------------------
+
+By default the object is one more variable of the fit, updated by the optimizer together with the tip-tilt and the
+modes (``optimization.object: joint``). With ``optimization.object: eliminated`` it is not a variable: for the current
+PSFs the synthetic frames are linear in the object, so the weighted MSE plus a Wiener prior is a quadratic in the object,
+and its minimum is solved at every step by conjugate gradients. The tip-tilt and the modes then move along the gradient
+of this profile loss, which at the solved object is the gradient of the loss with the object held fixed (Danskin). The
+optimizer sees only the PSF parameters, so ``lr_obj`` is not used. The options are:
+
+* ``object`` : ``joint`` (the default) or ``eliminated``.
+* ``object_prior_scale`` : scale ``c`` of the Wiener prior ``c n^2 sigma^2 / P(f)``, with ``sigma^2`` the mean noise
+  variance of the burst and ``P(f)`` the azimuthal mean of the power of its mean frame (default 0.03). ``P(f)`` is the
+  power of the object times the mean MTF squared, so with ``c = 1`` the prior is too strong at high frequencies by
+  that factor and the object comes out smooth; ``c = 0`` lets the noise through. On the 8542 burst of the example the
+  restored power at half the cutoff is 0.9, 7, 14 and 20 times that of the best frame for ``c`` = 1, 0.1, 0.03 and 0.01;
+  0.03 keeps the small scales without the noise texture of 0.01.
+* ``object_cg_tol`` : the conjugate gradients stop when the residual is this fraction of the right-hand side (default 1e-3).
+* ``object_cg_maxiter`` : at most this many conjugate-gradient iterations per step (default 60). The preconditioner is
+  the circulant approximation of the normal operator, probed again every 10 steps; with it a step takes 1 to 2
+  iterations once the fit has settled.
+
+The conjugate gradients need a quadratic, so the object regularizations of the ``regularization`` block are not used
+with ``eliminated`` (a warning says so). The cost is about that of ``joint`` (100 s per 256-px scene, 150
+iterations, on a Tesla T4).
+
+A note on the synthetic benchmark scenes (``benchmarks/scenes.py``): their truth is the sharpest raw frame of the
+example's burst, an image already blurred by the seeing, so a restoration that recovers more small-scale structure
+than that frame counts it as error, and the rms error is dominated by the large scales. On those scenes the object error
+through a hard mask at 0.75 of the cutoff is 0.134 with ``joint``, and with ``eliminated`` and the coefficient prior
+below it falls as ``c`` grows (0.149, 0.121, 0.105, 0.102 for ``c`` = 0.01, 0.03, 0.1, 0.3) while the small scales
+are lost. The default 0.03 is chosen on the real burst, not on that error.
+
+The synthetic frames are prepared as the observed ones: the frames are apodized after the seeing has blurred them
+(the mean, or the plane with ``images.remove_gradient_apodization``, taken out, then the window), so the model blurs the
+object and applies the window to the result. The object itself is not apodized, and is returned without the window.
+
+A prior on the PSF coefficients
+-------------------------------
+
+With ``psf.coefficients_prior: 1.0`` the NMF coefficients of every node and frame, as fractions of a PSF of unit area,
+get a Gaussian prior: the mean and covariance of the coefficients of the PSFs the basis was trained on (the ``coeffs``
+array that ``torchmfbd.Basis`` saves with the basis), with a ridge of 1e-3 of the largest eigenvalue. The prior is in
+the units of the MSE, scaled by the mean noise variance of the burst, so the weight 1 is the Bayesian one; 0 (the
+default) switches it off. Without it the 150 free coefficients of a node fit noise: started at the true PSFs, a fit
+drifts to sharper PSFs with a lower loss than the truth.
+
+On the six synthetic D/r0 = 5 scenes (as above, with ``c`` = 0.1) the object error is 0.119 with ``object:
+eliminated`` and 0.105 with the prior as well; with ``c`` = 0.03, 0.124 and 0.121. With ``object: joint`` the prior
+does not help (0.148 with and without it, measured before the window was moved after the blur). The example
+``examples/spot_sv_8542/spot_8542_nmf_sv_eliminated.py`` (configuration ``nmf_sv_eliminated.yaml``) uses the
+eliminated object with ``c = 0.03`` and the prior.
+
 Output
 ------
 

@@ -128,6 +128,39 @@ def anneal_reset(opt, policy, memory, collapse=1e-3):
     reset_optimizer(opt)
     return True
 
+_upsample_matrices = {}
+
+def upsample_bilinear(x, size):
+    """
+    F.interpolate(x, size, mode='bilinear') of a (..., ny, nx) tensor, done as two matrix products, A_y @ x @ A_x^T.
+
+    The bilinear map is separable, so it is the product of two 1-D interpolations. The matrices are built once per size
+    with F.interpolate itself, so the map is the same one. The gain is in the gradient: the backward of F.interpolate on
+    CUDA scatters with atomic additions, which is slow when a small grid is spread over many pixels; here it is another
+    matrix product.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Input of shape (..., ny, nx).
+    size : tuple of int
+        Output size (ny_out, nx_out).
+
+    Returns
+    -------
+    torch.Tensor
+        Output of shape (..., ny_out, nx_out).
+    """
+    ny, nx = x.shape[-2:]
+    A = []
+    for n_in, n_out in ((ny, size[0]), (nx, size[1])):
+        key = (n_in, n_out, x.device, x.dtype)
+        if key not in _upsample_matrices:
+            eye = torch.eye(n_in, dtype=torch.float64)[:, None, :]
+            m = F.interpolate(eye, size=n_out, mode='linear', align_corners=False)[:, 0, :].T
+            _upsample_matrices[key] = m.contiguous().to(device=x.device, dtype=x.dtype)
+        A.append(_upsample_matrices[key])
+    return A[0] @ x @ A[1].T
 
 def sigmoid(x):
     return 1 / (1 + np.exp(-x))
