@@ -1058,7 +1058,7 @@ def restore_gp(frames, config, images, good, flags=None, transfers=None, psf_err
     return np.stack(list(map(one, range(n_t))))
 
 
-def snr_flags(frames, config, ratio=0.5, n_frames=15):
+def snr_flags(frames, config, ratio=0.25, n_frames=15, verbose=True):
     """
     The good and the bad steps of a series by each step's own signal-to-noise ratio (noise.step_snr on its first n_frames
     frames): a step is bad when its SNR is below `ratio` times the median of the series.
@@ -1069,9 +1069,12 @@ def snr_flags(frames, config, ratio=0.5, n_frames=15):
     steps at least 8.1, of the bad at most 5.2), where flag_steps missed bad steps and flagged good ones on the CHROMIS truth. The
     series of examples/spot_8542_anchor with the flow blend of its good neighbours at these steps (hybrid(series, blend,
     flags, good)) was the best recipe on both: bad steps 0.230 / 0.239 against 0.262 / 0.318 for the series alone, good
-    steps unchanged. On real data `ratio` 0.5 flags too much: on the 8542 example steps 6, 16, 17, 45, 47 and 48 (median SNR
-    295; only 16, at 4.2, is clearly bad), on CHROMIS 4_1 and 1_2 also step 47, which the seeing proxy calls good; 0.2-0.3 matched
-    the seeing proxy there, but missed a bad step of a synthetic block of 6, where the median falls.
+    steps unchanged. Those runs flagged at half the median; on real data that flags too much: on the 8542 example steps 6, 16,
+    17, 45, 47 and 48 (median SNR 295; only 16, at 4.2, is clearly bad), on CHROMIS 4_1 and 1_2 also step 47, which the seeing
+    proxy calls good. A quarter of the median (the default) flags 16 and 47 on the 8542 example and 43-46 on CHROMIS, as the seeing
+    proxy, and still found every D/r0 12 step of the synthetic blocks of 4 and 6 with no good step flagged; with many bad steps
+    the median falls, and in one seed of the block of 6 the threshold was only 1.01 times the SNR of a bad step (0.2 of the median
+    missed it). Steps at D/r0 8 (SNR 0.2-0.6 of the median) are left to the series. Read the steps it reports.
 
     Parameters
     ----------
@@ -1083,6 +1086,8 @@ def snr_flags(frames, config, ratio=0.5, n_frames=15):
         A step is bad below ratio times the median SNR.
     n_frames : int
         Frames of each step the SNR is measured on.
+    verbose : bool
+        Print the median SNR, the threshold and the flagged steps with their SNR.
 
     Returns
     -------
@@ -1104,4 +1109,7 @@ def snr_flags(frames, config, ratio=0.5, n_frames=15):
     rho = np.hypot(*np.meshgrid(fy, fx, indexing="ij")) / cutoff_frequency(config)
     snr = step_snr(torch.tensor(x[:, :n_frames]).double(), torch.tensor(rho)).numpy()
     flags = snr < ratio * np.median(snr)
+    if verbose:
+        bad = ", ".join(f"{t} ({snr[t]:.3g})" for t in np.flatnonzero(flags)) or "none"
+        print(f"snr_flags: median SNR {np.median(snr):.3g}, threshold {ratio * np.median(snr):.3g} ({ratio} of it); bad steps: {bad}")
     return snr, [int(t) for t in np.flatnonzero(~flags)], flags

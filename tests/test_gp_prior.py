@@ -133,7 +133,7 @@ def test_prior_variance_grows_with_the_gap():
     assert C.shape == (64, 64) and U.shape == (64, 64) and np.all(C > 0) and np.all(np.isfinite(C))
 
 
-def test_snr_flags_finds_the_noisy_steps():
+def test_snr_flags_finds_the_noisy_steps(capsys):
     # 6 steps of one field; steps 2 and 3 with 20 times the noise: they are the flags, the others the good steps
     with open(HERE / "joint.yaml") as f:
         cfg = yaml.safe_load(f)
@@ -147,5 +147,8 @@ def test_snr_flags_finds_the_noisy_steps():
     frames = np.stack([np.stack([img + (0.2 if t in (2, 3) else 0.01) * g.standard_normal((n, n)) for _ in range(5)]) for t in range(6)])
     snr, good, flags = series.snr_flags(frames, cfg)
     assert list(np.flatnonzero(flags)) == [2, 3] and good == [0, 1, 4, 5]
+    assert "bad steps: 2 (" in capsys.readouterr().out
+    series.snr_flags(frames, cfg, verbose=False)
+    assert capsys.readouterr().out == ""
     with pytest.raises(ValueError, match="expected"):
         series.snr_flags(frames[0], cfg)
