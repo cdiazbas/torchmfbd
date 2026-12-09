@@ -343,6 +343,30 @@ the library's configuration and LBFGS 10 (November 2026).
   the restorations, so the neighbours are the incomplete ones. A prior centred on the blend pulls such a step down:
   leave the good steps their own data.
 
+* **A bad step: take the blend of the series at the steps whose own SNR is low** (``series.snr_flags``,
+  ``series.hybrid``). On synthetic 16-step series with a truth (2026-12-08/09, 4 seeds each; 4 steps at D/r0 12, single
+  or as a block of 4 with good sources 5-6 steps apart; truth the 8542 best frames or CHROMIS 4_1 restored with 165
+  frames), the series of the example kept at the good steps and the flow blend of its good neighbours at the steps whose
+  SNR (``noise.step_snr``) is below half the median gave the bad steps 0.222 / 0.230 / 0.239 against 0.246 / 0.262 / 0.318
+  for the series alone (single steps / block, 8542 truth / block, CHROMIS truth), the good steps unchanged. On the blocks
+  the SNR found exactly the bad steps in every seed; ``flag_steps``, which compares a step with the blend of its
+  neighbours, found the single ones but missed bad steps and flagged good ones on the CHROMIS truth. With
+  fitted PSFs the burst of a bad step adds nothing the blend does not carry: the PSFs of a step at D/r0 12 are fitted 1.3-1.9
+  times too strong in MTF. Whether the burst would add something when the Sun changes faster between steps than on these
+  truths is not measured.
+
+* **The Gaussian-process prior on a step** (``Deconvolution.add_object_prior``, ``series.restore_gp``; experimental).
+  Each step fitted alone with O ~ N(blend of the good neighbours, how far a step strays from such a blend), the idea
+  being to take the burst where it is good and the neighbours where it is not. Written naively it tied the series (bad
+  steps 0.244 against 0.245); it needs four terms. The mean must be undone of its restorations' filter, otherwise the fit
+  inflates the PSFs of good steps to match a soft mean (MTF 1.26-1.39 times the true one). Where the mean carries no
+  information the variance must be the object's own power, not the flat s_u (with s_u the posterior let the noise
+  through: 0.605). The PSFs need the evidence, not the profiled loss (+ log(s2 + C sum|S|^2)). The fitted PSFs' error goes
+  in as noise. With all four: 0.225, the level of the plain blend (0.222), so the theory holds. But it does not beat the
+  blend at bad steps nor the series at good ones on any truth tried (CHROMIS truth: bad 0.248-0.264, good 0.162-0.168
+  against 0.143 for the series). A model error proportional to the object's power, which helped with the true PSFs, ruined
+  the fit with fitted ones (bad steps 0.428).
+
 
 Judging a result without a truth
 --------------------------------
