@@ -107,7 +107,7 @@ def destretch(frames,
             optimizer.zero_grad()
 
             tt_iter = rearrange(tiptilt, 'nb nf d nx ny -> (nb nf) d nx ny')            
-            tt_iter = F.interpolate(tt_iter, size=(n_x, n_y), mode='bilinear')
+            tt_iter = util.upsample_bilinear(tt_iter, (n_x, n_y))
             warped = warp(im_refine, tt_iter, mode='bilinear')
             warped = rearrange(warped, '(nb nf) no nx ny -> nb no nf nx ny', nb=n_seq)
 

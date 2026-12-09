@@ -5,7 +5,7 @@ import torchmfbd.util as util
 import torch
 import torch.nn.functional as F
 from torchmfbd.deconvolution import Deconvolution
-from torchmfbd.warp import warp
+from torchmfbd.warp import warp_by_shifts
 from tqdm import tqdm
 from einops import rearrange
 from collections import OrderedDict
@@ -104,9 +104,30 @@ class DeconvolutionSV(Deconvolution):
                 self.coeffs_diffraction /= np.sum(self.coeffs_diffraction)
                             
                 min_coeff = np.min(self.coeffs_diffraction[self.coeffs_diffraction > 0])
-                ind = np.where(self.coeffs_diffraction == 0)[0]            
+                ind = np.where(self.coeffs_diffraction == 0)[0]
                 self.modes_init = np.copy(self.coeffs_diffraction)
-                self.modes_init[ind] = 0.1 * min_coeff * np.random.rand(len(ind))            
+                self.modes_init[ind] = 0.1 * min_coeff * np.random.rand(len(ind))
+
+            # Gaussian prior on the coefficients of each node and frame: the mean and covariance of the coefficients of
+            # the training PSFs, as fractions of unit area (the quantity the fit uses), with a ridge of 1e-3 of the
+            # largest eigenvalue. Its weight psf.coefficients_prior = 1 is the Bayesian one (see deconvolve)
+            self.coefficients_prior = float(self.config['psf'].get('coefficients_prior', 0.0))
+            if self.coefficients_prior < 0:
+                raise ValueError(f"psf.coefficients_prior must be >= 0, got {self.coefficients_prior}")
+            if self.coefficients_prior > 0:
+                if self.psf_model.lower() != 'nmf':
+                    raise ValueError("psf.coefficients_prior needs the nmf model (coefficients that are fractions of the PSF)")
+                if 'coeffs' not in f.files:
+                    raise ValueError(f"psf.coefficients_prior needs the coefficients of the training PSFs ('coeffs') in {self.basis_file}")
+                if basis_power != 1.0:
+                    self.logger.warning("psf.coefficients_prior is computed from the atoms before the 'fat wing' power")
+                c = f['coeffs'][:, 0:self.n_modes] * f['basis'][0:self.n_modes, :].sum(axis=1)[None, :]
+                q = c / np.sum(c, axis=1, keepdims=True)
+                cov = np.cov(q.T)
+                cov += 1e-3 * np.linalg.eigvalsh(cov).max() * np.eye(self.n_modes)
+                self.prior_mean = torch.tensor(q.mean(axis=0).astype('float32')).to(self.device)
+                self.prior_precision = torch.tensor(np.linalg.inv(cov).astype('float32')).to(self.device)
+                self.logger.info(f"  * Prior on the coefficients from {q.shape[0]} training PSFs, weight {self.coefficients_prior:g}")
         else:
             raise Exception(f"Spatially variant deconvolution cannot be used with PSF model {self.psf_model}")
                           
@@ -132,7 +153,22 @@ class DeconvolutionSV(Deconvolution):
         self.logger.info(f"  * lr_tt   ={self.lr_tiptilt}")
         self.logger.info(f"  * lr_modes={self.lr_modes}")
         self.logger.info(f"  * Scale of softplus {self.config['optimization']['softplus_scale']}...")
-        
+
+        # The object: a variable of the fit, updated by the optimizer with the PSFs (joint), or eliminated (eliminated):
+        # for the current PSFs the frames are linear in the object, so the weighted MSE plus a Wiener prior is a quadratic
+        # whose minimum is solved at every step, and the step on the PSFs is the gradient of that profile loss (Danskin)
+        self.object_mode = str(self.config['optimization'].get('object', 'joint')).lower()
+        if self.object_mode not in ('joint', 'eliminated'):
+            raise ValueError(f"optimization.object must be joint or eliminated, got {self.object_mode}")
+        # P(f) of the Wiener prior is the power of the blurred mean frame, the object's times the mean MTF^2, so the
+        # prior is too strong at high frequencies by that factor: 0.03 keeps the small scales without letting noise in
+        self.object_prior_scale = float(self.config['optimization'].get('object_prior_scale', 0.03))
+        self.object_cg_tol = float(self.config['optimization'].get('object_cg_tol', 1e-3))
+        self.object_cg_maxiter = int(self.config['optimization'].get('object_cg_maxiter', 60))
+        if self.object_prior_scale < 0 or self.object_cg_tol <= 0 or self.object_cg_maxiter < 1:
+            raise ValueError("optimization.object_prior_scale must be >= 0, object_cg_tol > 0 and object_cg_maxiter >= 1")
+        self.logger.info(f"  * Object {self.object_mode}" + (f" (Wiener prior x{self.object_prior_scale:g}, CG to {self.object_cg_tol:g}, at most {self.object_cg_maxiter} iterations)" if self.object_mode == 'eliminated' else ""))
+
     def define_basis(self):
 
         self.rho = [None] * self.n_o
@@ -182,30 +218,24 @@ class DeconvolutionSV(Deconvolution):
 
     def fft_filter_image(self, obj, mask_diffraction):
         """
-        Filter the object in Fourier space
-        It simply multiplies the FFT of the object (properly apodized) by the Fourier filter
-        and returns the inverse FFT of the result. This can be used to avoid structures above
-        the diffraction limit.
+        Filter the object in Fourier space: the FFT of the object times the Fourier filter, transformed back. This
+        removes the structures above the cutoff of the filter. The object is not apodized: the window belongs to the
+        frames, after the blur (see prepare_synthetic).
         """
-        
-        # Apodize the object
-        
-        mean_val = torch.mean(obj, dim=(-1, -2), keepdims=True)
-        obj1 = obj - mean_val        
-        obj2 = obj1 * self.window[None, :, :]
-        obj3 = obj2 + mean_val
+        return torch.fft.ifft2(torch.fft.fft2(obj) * mask_diffraction[None, ...]).real
 
-        del obj1, obj2
+    def prepare_synthetic(self, syn):
+        """
+        The synthetic frames prepared as util.apodize prepared the observed ones, after the blur: with
+        images.remove_gradient_apodization the plane was subtracted from the frames and the model frames, made from an
+        object without that plane, are only multiplied by the window; otherwise the mean is taken out, the window
+        applied and the mean put back.
+        """
+        if self.remove_gradient_apodization:
+            return syn * self.window
+        mn = torch.mean(syn, dim=(-1, -2), keepdim=True)
+        return (syn - mn) * self.window + mn
 
-        # Apply the mask
-        objf1 = torch.fft.fft2(obj3)        
-        objf2 = objf1 * mask_diffraction[None, ...]
-        obj = torch.fft.ifft2(objf2).real
-
-        del objf1, objf2
-
-        return obj
-    
     def compute_syn(self, ns, nf, obj_filtered, tiptilt, modes, infer_tiptilt, infer_modes, i_o):
         """
         Compute the synthetic image based on the inferred object, tip-tilt, and modes.
@@ -230,7 +260,7 @@ class DeconvolutionSV(Deconvolution):
             tmp_obj = obj_filtered[:, None, None, :, :].expand(ns, nf, 1, self.npix, self.npix)
             tmp_obj = rearrange(tmp_obj, 'b nf no nx ny -> (b nf) no nx ny')
             tmp_tt = rearrange(tiptilt, 'b nf d nx ny -> (b nf) d nx ny')
-            obj_tt = warp(tmp_obj, tmp_tt)
+            obj_tt = warp_by_shifts(tmp_obj, tmp_tt)
             obj_tt = rearrange(obj_tt, '(b nf) no nx ny -> b no nf nx ny', b=ns)
 
             del tmp_obj, tmp_tt
@@ -252,14 +282,9 @@ class DeconvolutionSV(Deconvolution):
             else:
                 modes_unitarea = modes
             
-            # Optimization: Apply apodization window to the object ONCE before mode expansion
-            # This is equivalent to applying it per-mode but much faster
-            mn = torch.mean(obj_tt, dim=(-1, -2), keepdims=True)
-            obj_tt_apod = (obj_tt - mn) * self.window[None, None, None, :, :] + mn
-            
-            # Compute the product of the apodized object and the modes
+            # Compute the product of the object and the modes (the window comes after the blur, in prepare_synthetic)
             # shape: (ns, nf, 1, n_modes, nx, ny) * (ns, 1, nf, n_modes, nx, ny) -> 6D
-            obj_tt_expanded = obj_tt_apod[:, :, :, None, :, :] * modes_unitarea[:, None, :, :, :, :]
+            obj_tt_expanded = obj_tt[:, :, :, None, :, :] * modes_unitarea[:, None, :, :, :, :]
             
             # Compute convolution of current object with the PSF modes using rfft2
             obj_tt_modes_fft = torch.fft.rfft2(obj_tt_expanded)
@@ -275,25 +300,148 @@ class DeconvolutionSV(Deconvolution):
             # In the case of the PCA basis, we need to normalize by the
             # convolution of the modes with the PCA basis
             if self.psf_model.lower() == 'pca':
-                mn = torch.mean(modes, dim=(-1, -2), keepdims=True)
-                modes_norm = (modes - mn) * self.window[None, None, None, :, :] + mn
-                
                 # Compute convolution using rfft2, summing in Fourier domain using einsum
-                modes_norm_fft = torch.fft.rfft2(modes_norm)
+                modes_norm_fft = torch.fft.rfft2(modes)
                 norm_ft = torch.einsum('b...mxy, mxy -> b...xy', modes_norm_fft, self.psf_modes_fft)
                 norm = torch.fft.irfft2(norm_ft, s=(self.npix, self.npix))
                 
                 syn = syn / norm
 
-                del norm, norm_ft, modes_norm_fft, modes_norm
+                del norm, norm_ft, modes_norm_fft
 
         else:
             syn = obj_tt
             modes_unitarea = None
+
+        # The frames were apodized after the seeing blurred them: the synthetic frames are prepared the same way
+        syn = self.prepare_synthetic(syn)
         
         return syn[:, 0, ...], tiptilt, modes_unitarea
-                            
-    def deconvolve(self,                   
+
+    def data_loss(self, i_o, obj, tiptilt_hr, modes_hr, frames, weight, batches, infer_tiptilt=True, infer_modes=True):
+        """
+        The weighted MSE of object i_o as deconvolve() computes it: the object through the image filter, the synthetic
+        frames of compute_syn, the mean of weight * (syn - frames)^2 per batch of frames, summed over the batches.
+
+        Returns the loss and the filtered object.
+        """
+        n_seq = obj.shape[0]
+        if self.image_filter[i_o] == 'tophat':
+            obj_filtered = self.fft_filter_image(obj, self.mask_diffraction_th[i_o])
+        else:
+            obj_filtered = obj
+        loss = torch.tensor(0.0).to(self.device)
+        for ind in batches:
+            syn, _, _ = self.compute_syn(n_seq, len(ind), obj_filtered, tiptilt_hr[:, ind, ...], modes_hr[:, ind, ...],
+                                         infer_tiptilt, infer_modes, i_o)
+            loss += torch.mean(weight[:, ind, None, None] * (syn - frames[:, ind, :, :])**2)
+        return loss, obj_filtered
+
+    def wiener_prior(self, frames, sigma, n_batches):
+        """
+        The object prior of the eliminated object, (object_prior_scale / (n_seq n_f n^4 / n_batches)) sum_f lambda(f) |FFT o(f)|^2
+        with lambda = n^2 sigma^2 / P(f): sigma^2 the mean noise variance of the sequence, P(f) the azimuthal mean of
+        the power of its mean frame. P(f) is the object's power times the mean MTF^2, so the prior is on the strong side
+        at high frequencies. The scale makes it comparable to the MSE, a mean over the frames of a batch.
+
+        Returns lambda (n_seq, n, n), zero at f = 0, and the scale.
+        """
+        n_seq, n_f, n, _ = frames.shape
+        mean_frame = torch.mean(frames, dim=1)
+        power = torch.abs(torch.fft.fft2(mean_frame - torch.mean(mean_frame, dim=(-1, -2), keepdim=True)))**2
+        f = torch.fft.fftfreq(n, device=frames.device)
+        ring = torch.clamp((torch.sqrt(f[:, None]**2 + f[None, :]**2) * n).round().long(), max=n).flatten()
+        ring = ring[None, :].expand(n_seq, -1)
+        total = torch.zeros(n_seq, n + 1, device=frames.device).scatter_add_(1, ring, power.reshape(n_seq, -1))
+        count = torch.zeros(n_seq, n + 1, device=frames.device).scatter_add_(1, ring, torch.ones_like(power).reshape(n_seq, -1))
+        profile = total / torch.clamp(count, min=1)
+        floor = torch.stack([p[p > 0].min() for p in profile])
+        profile = torch.maximum(profile, floor[:, None])
+        s2 = torch.mean(sigma**2, dim=1)
+        lam = n**2 * s2[:, None] / torch.gather(profile, 1, ring)
+        lam = lam.reshape(n_seq, n, n)
+        lam[:, 0, 0] = 0.0
+        return lam, self.object_prior_scale * n_batches / (n_seq * n_f * n**4)
+
+    def object_gradient(self, i_o, obj, tiptilt_hr, modes_hr, frames, weight, batches, lam, scale, infer_tiptilt, infer_modes):
+        """Gradient with respect to the object of the weighted MSE plus the Wiener prior, the PSFs held fixed."""
+        obj = obj.detach().requires_grad_(True)
+        loss, _ = self.data_loss(i_o, obj, tiptilt_hr.detach(), modes_hr.detach(), frames, weight, batches, infer_tiptilt, infer_modes)
+        loss = loss + scale * torch.sum(lam * torch.abs(torch.fft.fft2(obj))**2)
+        return torch.autograd.grad(loss, obj)[0]
+
+    def object_preconditioner(self, grad, like):
+        """
+        Symbol of the circulant approximation of the normal operator of the object: its response to an impulse at the
+        centre of the field, per sequence. `grad` maps an object (shaped as `like`) to the gradient of the quadratic; as
+        the gradient is affine in the object, grad(e) - grad(0) is the operator applied to e.
+        """
+        n = self.npix
+        zero = torch.zeros_like(like)
+        e = zero.clone()
+        e[:, n // 2, n // 2] = 1.0
+        h = grad(e) - grad(zero)
+        symbol = torch.fft.fft2(torch.roll(h, shifts=(-(n // 2), -(n // 2)), dims=(-2, -1))).real
+        return torch.clamp(symbol, min=1e-6 * torch.amax(torch.abs(symbol), dim=(-1, -2), keepdim=True))
+
+    def solve_object(self, obj, grad, symbol):
+        """
+        The minimum of the quadratic by conjugate gradients preconditioned with the circulant symbol, from obj, until
+        the residual is object_cg_tol of the right-hand side or after object_cg_maxiter iterations.
+
+        Returns the object, the number of iterations and the residual relative to the right-hand side.
+        """
+        def prec(r):
+            return torch.fft.ifft2(torch.fft.fft2(r) / symbol).real
+        rhs = torch.linalg.norm(grad(torch.zeros_like(obj)))
+        g = grad(obj)
+        r = -g
+        z = prec(r)
+        p = z.clone()
+        rz = torch.sum(r * z)
+        k = 0
+        while k < self.object_cg_maxiter and torch.linalg.norm(r) > self.object_cg_tol * rhs:
+            Ap = grad(obj + p) - g
+            alpha = rz / (torch.sum(p * Ap) + 1e-30)
+            obj = obj + alpha * p
+            g = g + alpha * Ap
+            r = r - alpha * Ap
+            z = prec(r)
+            rz_new = torch.sum(r * z)
+            p = z + (rz_new / rz) * p
+            rz = rz_new
+            k += 1
+        return obj.detach(), k, float(torch.linalg.norm(r) / (rhs + 1e-30))
+
+    def coefficient_prior(self, modes, s2, n_batches):
+        """
+        The Gaussian prior on the coefficients in the units of the MSE: the MSE is a mean of weight * (syn - frames)^2,
+        weight = s2 / sigma^2 with s2 the mean noise variance of the sequence, so it is (2 s2 / M) times the
+        log-likelihood chi^2 / 2, M = n_seq n_f n^2 / n_batches pixels per mean. The prior -log p = 1/2 sum dq^T S^-1 dq
+        enters with the same factor: (s2 / M) sum over sequences, frames and nodes of dq^T S^-1 dq, times
+        psf.coefficients_prior (1 = the Bayesian weight).
+
+        modes: (n_seq, n_f, n_modes, gy, gx) before the softplus; s2: (n_seq,).
+        """
+        scale = self.config['optimization'].get('softplus_scale', 1.0)
+        q = F.softplus(scale * modes) / scale
+        q = q / (torch.sum(q, dim=2, keepdim=True) + 1e-12)
+        dq = rearrange(q, 'b nf nm gy gx -> b (nf gy gx) nm') - self.prior_mean
+        maha = torch.sum((dq @ self.prior_precision) * dq, dim=(1, 2))
+        n_seq = modes.shape[0]
+        return self.coefficients_prior * torch.sum(s2 * maha) * n_batches / (n_seq * self.n_f * self.npix**2)
+
+    def grids_to_pixels(self, tiptilt, modes, n_seq):
+        """Tip-tilt and modes from their grids to the pixels of the patch, as the optimization loop spreads them."""
+        if self.ngrid_modes == self.npix:
+            return tiptilt, modes
+        tmp = rearrange(tiptilt, 'b nf d nx ny -> (b nf) d nx ny')
+        tiptilt_hr = rearrange(util.upsample_bilinear(tmp, (self.npix, self.npix)), '(b nf) d nx ny -> b nf d nx ny', b=n_seq)
+        tmp = rearrange(modes, 'b nf nm nx ny -> (b nf) nm nx ny')
+        modes_hr = rearrange(util.upsample_bilinear(tmp, (self.npix, self.npix)), '(b nf) nm nx ny -> b nf nm nx ny', b=n_seq)
+        return tiptilt_hr, modes_hr
+
+    def deconvolve(self,
                    simultaneous_sequences=1,
                    infer_tiptilt=True, 
                    infer_modes=True, 
@@ -383,6 +531,12 @@ class DeconvolutionSV(Deconvolution):
                 
         self.finite_difference = util.FiniteDifference().to(self.device)
         self.set_regularizations()
+
+        # The eliminated object has the Wiener prior only: the conjugate gradients need a quadratic
+        if self.object_mode == 'eliminated' and len(self.index_regularization['object']) > 0:
+            msg = "DeconvolutionSV with optimization.object = eliminated does not use the object regularizations; they are ignored"
+            self.logger.warning(msg)
+            warnings.warn(msg, UserWarning)
 
         # Compute the diffraction masks
         self.compute_diffraction_masks()
@@ -508,8 +662,35 @@ class DeconvolutionSV(Deconvolution):
             tiptilt_infer = tiptilt.clone().detach().to(self.device).requires_grad_(True)
             
             # Parameters to be optimized
-            parameters = [{'params': obj_infer, 'lr': self.lr_obj}, {'params': modes_infer, 'lr': self.lr_modes}, {'params': tiptilt_infer, 'lr': self.lr_tiptilt}]
-            
+            if self.object_mode == 'joint':
+                parameters = [{'params': obj_infer, 'lr': self.lr_obj}, {'params': modes_infer, 'lr': self.lr_modes}, {'params': tiptilt_infer, 'lr': self.lr_tiptilt}]
+            else:
+                # The object is solved, not stepped: the optimizer sees the PSF parameters only
+                parameters = [{'params': modes_infer, 'lr': self.lr_modes}, {'params': tiptilt_infer, 'lr': self.lr_tiptilt}]
+                frame_batches = np.array_split(np.arange(self.n_f), np.ceil(self.n_f / self.batch_size))
+                prior = [self.wiener_prior(frames_apodized_seq[i], sigma_seq[i], len(frame_batches)) for i in range(self.n_o)]
+                symbol = [None] * self.n_o
+                self.cg_iterations = []
+                self.cg_residuals = []
+
+                def object_grad(i, tt_hr, md_hr):
+                    return lambda o: self.object_gradient(i, o, tt_hr, md_hr, frames_apodized_seq[i], weight_seq[i], frame_batches,
+                                                          prior[i][0], prior[i][1], infer_tiptilt, infer_modes)
+
+                def eliminate(tt_lr, md_lr, probe):
+                    """The objects for the PSFs of tt_lr, md_lr (the grids): minimum of the MSE plus the Wiener prior."""
+                    with torch.no_grad():
+                        tt_hr, md_hr = self.grids_to_pixels(tt_lr.detach(), md_lr.detach(), n_seq)
+                    for i in range(self.n_o):
+                        grad = object_grad(i, tt_hr, md_hr)
+                        if probe or symbol[i] is None:
+                            symbol[i] = self.object_preconditioner(grad, obj_infer[i])
+                        obj_infer[i], k, rel = self.solve_object(obj_infer[i].detach(), grad, symbol[i])
+                        self.cg_iterations.append(k)
+                        self.cg_residuals.append(rel)
+
+                obj_infer = [o.detach() for o in obj_infer]
+
             # Define the optimizer and the scheduler
             optimizer = torch.optim.AdamW(parameters)
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, 3*n_iterations)            
@@ -523,7 +704,11 @@ class DeconvolutionSV(Deconvolution):
             for loop in t:
                                     
                 optimizer.zero_grad(set_to_none=True)
-            
+
+                # The eliminated object: solved for the current PSFs (the preconditioner probed again every 10 steps)
+                if self.object_mode == 'eliminated':
+                    eliminate(tiptilt_infer, modes_infer, probe=(loop % 10 == 0))
+
                 # Partition the frames in batches
                 indices = np.arange(self.n_f)
                 
@@ -539,12 +724,12 @@ class DeconvolutionSV(Deconvolution):
                 # tiptilt_infer/modes_infer don't change across frame batches within a step.
                 if self.ngrid_modes != self.npix:
                     tmp = rearrange(tiptilt_infer, 'b nf d nx ny -> (b nf) d nx ny')
-                    tiptilt_hr = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                    tiptilt_hr = util.upsample_bilinear(tmp, (self.npix, self.npix))
                     tiptilt_hr = rearrange(tiptilt_hr, '(b nf) d nx ny -> b nf d nx ny', b=n_seq)
                     del tmp
 
                     tmp = rearrange(modes_infer, 'b nf nm nx ny -> (b nf) nm nx ny')
-                    modes_hr = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                    modes_hr = util.upsample_bilinear(tmp, (self.npix, self.npix))
                     modes_hr = rearrange(modes_hr, '(b nf) nm nx ny -> b nf nm nx ny', b=n_seq)
                     del tmp
                 else:
@@ -583,10 +768,20 @@ class DeconvolutionSV(Deconvolution):
                 for index in self.index_regularization['modes']:
                     loss_modes += self.regularization[index](modes_infer)
 
-                # Object regularization
-                for index in self.index_regularization['object']:
-                    loss_obj += self.regularization[index](obj_filtered)
-                
+                # Prior on the coefficients, with the mean noise variance of each sequence (averaged over the objects)
+                if self.coefficients_prior > 0:
+                    s2_prior = torch.stack([torch.mean(sigma_seq[i]**2, dim=1) for i in range(self.n_o)]).mean(dim=0)
+                    loss_modes += self.coefficient_prior(modes_infer, s2_prior, len(indices))
+
+                # Object regularization (the eliminated object's prior is reported only: it has no gradient for the PSFs here)
+                if self.object_mode == 'joint':
+                    for index in self.index_regularization['object']:
+                        loss_obj += self.regularization[index](obj_filtered)
+                else:
+                    with torch.no_grad():
+                        for i in range(self.n_o):
+                            loss_obj += prior[i][1] * torch.sum(prior[i][0] * torch.abs(torch.fft.fft2(obj_infer[i]))**2)
+
                 # Total loss
                 loss = loss_mse + loss_tiptilt + loss_modes + loss_obj
 
@@ -610,8 +805,12 @@ class DeconvolutionSV(Deconvolution):
                     memory_usage = '0.0/0.0 MB'
                     memory_pct = '0.0%'
                 
-                current_lr_obj = optimizer.param_groups[0]['lr']
-                current_lr_modes = optimizer.param_groups[1]['lr']
+                if self.object_mode == 'joint':
+                    current_lr_obj = optimizer.param_groups[0]['lr']
+                    current_lr_modes = optimizer.param_groups[1]['lr']
+                else:
+                    current_lr_obj = 0.0
+                    current_lr_modes = optimizer.param_groups[0]['lr']
 
                 tmp = OrderedDict()
                 if self.cuda:
@@ -626,12 +825,23 @@ class DeconvolutionSV(Deconvolution):
                 tmp['LMOD'] = f'{loss_modes.item():8.6f}'
                 tmp['LOBJ'] = f'{loss_obj.item():8.6f}'
                 tmp['L'] = f'{loss.item():8.6f}'
+                if self.object_mode == 'eliminated':
+                    tmp['CG'] = f'{self.cg_iterations[-1]}'
 
                 t.set_postfix(ordered_dict = tmp)
 
                 losses.append(loss.detach())
 
             self.loss[i_seq] = torch.stack(losses)
+
+            # The eliminated object for the final PSFs (the loop's last one belongs to the PSFs before the last step)
+            if self.object_mode == 'eliminated':
+                eliminate(tiptilt_infer, modes_infer, probe=True)
+                for i in range(self.n_o):
+                    if self.image_filter[i] == 'tophat':
+                        obj_filtered[i] = self.fft_filter_image(obj_infer[i], self.mask_diffraction_th[i])
+                    else:
+                        obj_filtered[i] = obj_infer[i]
 
             if self.psf_model.lower() == 'nmf':
                 scale = self.config['optimization'].get('softplus_scale', 1.0)
@@ -642,13 +852,13 @@ class DeconvolutionSV(Deconvolution):
             # Final interpolation of the tiptilt and modes to the appropriate sizes
             if (self.ngrid_modes != self.npix):                
                 tmp = rearrange(tiptilt_infer, 'b nf d nx ny -> (b nf) d nx ny')
-                tiptilt = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                tiptilt = util.upsample_bilinear(tmp, (self.npix, self.npix))
                 tiptilt = rearrange(tiptilt, '(b nf) d nx ny -> b nf d nx ny', b=n_seq)
 
                 del tmp
 
                 tmp = rearrange(modes_infer, 'b nf nm nx ny -> (b nf) nm nx ny')
-                modes = F.interpolate(tmp, size=(self.npix, self.npix), mode='bilinear')
+                modes = util.upsample_bilinear(tmp, (self.npix, self.npix))
                 modes = rearrange(modes, '(b nf) nm nx ny -> b nf nm nx ny', b=n_seq)
 
                 del tmp

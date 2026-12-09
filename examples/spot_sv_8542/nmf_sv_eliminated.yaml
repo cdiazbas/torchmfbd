@@ -1,0 +1,58 @@
+telescope:
+    diameter: 100.0
+    central_obscuration : 0.0
+
+images:
+    n_pixel : 256
+    wavelength : 8542.0
+    pix_size : 0.059
+    apodization_border : 6
+    remove_gradient_apodization : True
+
+object1:
+    wavelength : 8542.0
+    image_filter: tophat
+    cutoff : [0.75, 0.75]
+
+object2:
+    wavelength : 8542.0
+    image_filter: tophat
+    cutoff : [0.75, 0.75]
+        
+optimization:
+    gpu : 0
+    transform : softplus
+    softplus_scale : 1000.0    
+    lr_obj : 0.02
+    lr_modes : 0.08
+    lr_tt : 0.003
+    object : eliminated             # the object solved at every step (conjugate gradients, Wiener prior), not fitted
+    object_prior_scale : 0.03       # the object's Wiener prior, scaled (1 smooths the small scales away, 0 lets the noise in)
+    object_cg_tol : 0.001
+    object_cg_maxiter : 60
+
+regularization:
+    smooth1:
+        variable: tiptilt
+        lambda: 0.01
+    smooth2:
+        variable: modes
+        lambda: 0.01
+
+psf:
+    model : nmf        
+    nmax_modes : 150
+    filename: '../basis/nmf_8542_n_150_r0_5_30.npz'
+    ngrid_modes: 8
+    coefficients_prior: 1.0         # Gaussian prior on the coefficients from the training PSFs of the basis (1 = Bayesian weight)
+
+initialization:
+    object : contrast
+    modes_std : 0.0
+
+annealing:
+    type: linear
+    start_pct : 0.0
+    end_pct : 0.85
+
+
