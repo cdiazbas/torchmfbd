@@ -15,9 +15,13 @@ The wide-band and narrow-band objects are fitted together, so the narrow band ge
 4. The series as kept (departure, flag_steps, hybrid): the usual fit at every step that departs from the blend of its
    good neighbours no more than the good steps do, the anchored one where it departs more; the narrow band on the flags
    of the wide band, mixed per band with the blend of its neighbours.
+5. The series with the blend at the steps of low SNR (snr_flags, hybrid): the series with anchors at every step whose
+   burst has at least a quarter of the median SNR, and at the others the flow blend of that series at the steps above
+   it, in both channels on the flags of the wide band. On synthetic series with a truth this was the best of what was
+   tried (docs: lessons).
 
-Writes reconstruction_anchor.h5 (objects of both runs, the usual fit and the kept series, anchors, weights, departures,
-flags) and anchor_contrast.png.
+Writes reconstruction_anchor.h5 (objects of both runs, the usual fit and both kept series, anchors, weights,
+departures, flags, the SNR of each step) and anchor_contrast.png.
 Needs sequence_8542_npix256_aligned.h5 in this folder, as spot_8542_time.
 
 Several GPUs, on one or several machines: with WORKDIR set to a folder every machine sees, the windows of both series
@@ -53,6 +57,12 @@ bursts with a truth the anchor through the gain gave the better object (Deconvol
 
 Step 4: only step 16 is flagged (threshold 0.0399). It takes the anchored restoration (wide band 0.097 -> 0.114, narrow
 band 0.204 -> 0.233), and the change around it falls to 0.010 / 0.059 / 0.067. Every other step keeps the usual fit.
+
+Step 5 (2026-12-10, two T4): median SNR 295, threshold 73.9; steps 16 (SNR 4.21) and 47 (23) take the blend of the series.
+Wide-band contrast, mean / good steps / step 16 / step 47: 0.126 / 0.129 / 0.122 / 0.122, against 0.126 / 0.129 / 0.113 / 0.123
+for the series with anchors; narrow band 0.238 / 0.247 / 0.235 / 0.234 against 0.238 / 0.247 / 0.219 / 0.234. The change from
+step 15 to 16 is 0.003 / 0.005 / 0.012 (series 0.012 / 0.048 / 0.042): the blend interpolates its neighbours, so its change is
+low by construction, not measured. Every other step keeps the series. (The step-4 run, flag_steps, flagged 16 and 17 this time.)
 """
 import copy
 import os
@@ -149,11 +159,19 @@ if __name__ == '__main__':
                        torchmfbd.hybrid(usual[1], runs['anchor'][1], flags, good, cutoff=cut)])
     print(f'flagged {list(np.flatnonzero(flags))} (threshold {threshold:.4f}); the rest keep the usual fit')
 
+    # 5. The series with the blend at the steps of low SNR: a step whose burst has less than a quarter of the median SNR
+    # carries little of its own, and its neighbours' blend is the better object; every other step keeps the series
+    snr, snr_good, low = torchmfbd.snr_flags(frames[:, 0], config)
+    blend = [torchmfbd.blend_anchors(runs['anchor'][i], snr_good)[0] for i in range(2)]
+    kept = np.stack([torchmfbd.hybrid(runs['anchor'][i], blend[i], low, snr_good) for i in range(2)])
+
     out = 'reconstruction_anchor.h5' if not workdir else f'reconstruction_anchor_{socket.gethostname()}_{os.getpid()}.h5'
     with h5py.File(out, 'w') as f:
-        for name, obj in (('usual', usual), *runs.items(), ('hybrid', hybrid)):
+        for name, obj in (('usual', usual), *runs.items(), ('hybrid', hybrid), ('kept', kept)):
             for i in range(2):
                 f.create_dataset(f'{name}_obj_{i}', data=obj[i])
+        f.create_dataset('snr', data=snr)
+        f.create_dataset('low_snr', data=low)
         f.create_dataset('anchor_0', data=anchors)
         f.create_dataset('anchor_weight', data=weights)
         f.create_dataset('anchor_gate', data=g)
@@ -171,12 +189,13 @@ if __name__ == '__main__':
     top = fig.add_subplot(gs[0, :])
     for name, obj, c in (('usual fit', usual, 'C7'), ('time term', runs['time'], 'C0'), ('time term + anchors', runs['anchor'], 'C3')):
         top.plot(con(obj[0]), color=c, label=f'{name}: wide band, mean contrast {con(obj[0]).mean():.3f}')
-    top.plot(np.flatnonzero(flags), con(usual[0])[flags], 'ko', mfc='none', ms=5, label='flagged steps (kept anchored)')
+    top.plot(con(kept[0]), color='k', lw=0.8, label=f'kept: series, blend at low SNR, mean contrast {con(kept[0]).mean():.3f}')
+    top.plot(np.flatnonzero(low), con(kept[0])[low], 'ks', mfc='none', ms=6, label=f'low SNR {list(np.flatnonzero(low))}: blend')
     top.plot(con(anchors), 'k:', label='anchor')
     top.set_xlabel('time step'); top.set_ylabel('contrast'); top.legend(fontsize=7)
     lo, hi = np.percentile(runs['anchor'][0, worst], [1, 99])
-    for j, (name, img) in enumerate((('usual fit', usual[0, worst]), ('anchor', anchors[worst]), ('time term', runs['time'][0, worst]),
-                                     ('time term + anchors', runs['anchor'][0, worst]))):
+    for j, (name, img) in enumerate((('usual fit', usual[0, worst]), ('anchor', anchors[worst]), ('time term + anchors', runs['anchor'][0, worst]),
+                                     ('kept', kept[0, worst]))):
         ax[1, j].imshow(img / img.mean(), cmap='gray', vmin=lo / runs['anchor'][0, worst].mean(), vmax=hi / runs['anchor'][0, worst].mean())
         ax[1, j].set_title(f'step {worst}, {name}: {con(img):.3f}', fontsize=8)
         ax[1, j].set_xticks([]); ax[1, j].set_yticks([])
