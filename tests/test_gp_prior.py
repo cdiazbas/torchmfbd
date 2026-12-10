@@ -62,6 +62,23 @@ def test_tight_prior_gives_its_mean(make_synthetic_frames):
     assert torch.allclose(o[b:-b, b:-b], ref[0][b:-b, b:-b], atol=2e-3, rtol=0)
 
 
+def test_tight_prior_gives_its_mean_with_its_own_plane(make_synthetic_frames):
+    # with remove_gradient_apodization the plane (mean value and gradient) is taken out of the frames and of the mean alike;
+    # a prior far tighter than the data must give back the mean's plane, not the frames' (here a strong ramp the mean has not)
+    cfg = _cfg()
+    cfg["images"]["remove_gradient_apodization"] = True
+    obj, frames = _burst(make_synthetic_frames, cfg)
+    n = frames.shape[-1]
+    ramp = 0.3 * np.linspace(-1.0, 1.0, n)[None, None, None, :]
+    frames = frames + (torch.tensor(ramp, dtype=frames.dtype) if isinstance(frames, torch.Tensor) else ramp.astype(frames.dtype))
+    mean = (1.0 + 0.1 * np.random.default_rng(5).standard_normal((1, n, n))).astype(np.float32)
+    d = _fit(frames, cfg, dict(mean=mean, variance=np.full((n, n), 1e-12, np.float32)))
+    ap, plane = torchmfbd.util.apodize(torch.tensor(mean)[:, None], d.window, gradient=True)
+    ref = torch.fft.ifft2(torch.fft.fft2(ap[:, 0].double()) * d.mask_diffraction_th[0].cpu()).real + plane[:, 0].double()
+    b = d.npix_apod
+    assert torch.allclose(d.obj[0][0].cpu().double()[b:-b, b:-b], ref[0][b:-b, b:-b], atol=2e-3, rtol=0)
+
+
 def test_psf_error_gives_the_mean(make_synthetic_frames):
     # with a huge error of the PSFs the data carry nothing: the object is the mean, whatever the variance
     cfg = _cfg()

@@ -2170,6 +2170,7 @@ class Deconvolution(object):
                 out_filter_ft[i] = out_ft[i] * self.mask_diffraction_th[i][None, :, :]
 
             # An object prior (add_object_prior): the posterior, with the diffraction mask only
+            plane_add = None
             prior = None if (time_coupled or self._prior_batch is None) else self._prior_terms(i, otf[i], s2_term)
             if prior is not None:
                 prior_mu, prior_C, prior_s2 = prior
@@ -2177,6 +2178,12 @@ class Deconvolution(object):
                 out_ft[i] = (k * Sconj_I + prior_mu * s2_term / prior_C) / (k * Sconj_S + s2_term / prior_C)
                 out_filter_ft[i] = out_ft[i] * self.mask_diffraction_th[i][None, :, :]
                 self._object_gain[i] = (k * Sconj_S / (k * Sconj_S + s2_term / prior_C)).real * self.mask_diffraction_th[i][None, :, :]
+                # the plane, removed from the frames and from the mean by the apodization, is combined as the posterior's lowest
+                # frequency: the frames' with the posterior's gain g0 there, the mean's with 1 - g0
+                PLm = self._prior_batch[i][5]
+                if self.remove_gradient_apodization and plane is not None and PLm is not None:
+                    g0 = (k * Sconj_S / (k * Sconj_S + s2_term / prior_C)).real[:, 0, 0][:, None, None]
+                    plane_add = g0 * plane[i][:, 0, :, :] + (1.0 - g0) * PLm.to(plane[i].device, plane[i].dtype)
 
             out_filter[i] = torch.fft.ifft2(out_filter_ft[i]).real
             
@@ -2187,7 +2194,7 @@ class Deconvolution(object):
             
             # Add the gradient that we removed
             if self.remove_gradient_apodization and plane is not None:
-                 out_filter[i] += plane[i][:, 0, :, :]
+                 out_filter[i] += plane_add if plane_add is not None else plane[i][:, 0, :, :]
         
         return out_ft, out_filter_ft, out_filter
     
@@ -2797,6 +2804,10 @@ class Deconvolution(object):
         evidence of the frames under that prior (evidence=True: the joint loss with D - S mean and the variance in place of
         s_u, plus log(s2 + C sum|S|^2), which penalises too strong PSFs), and the object of the result is the posterior
         (sum S* D / s2 + mean / C) / (sum |S|^2 / s2 + 1 / C), with the diffraction mask only (no scharmer or garrote mask).
+        With images.remove_gradient_apodization the plane (mean value and gradient) of the frames and of the mean, both taken
+        out by the apodization, is added back weighted as the posterior's lowest frequency; before 2026-12-10 the frames'
+        plane alone came back, so a tight prior returned its mean with the frames' plane (0.20 apart in a CHROMIS K-core
+        patch whose PSFs moved it 7-12 px).
 
         Measured on synthetic 16-step series with a truth (4 seeds, 4 steps at D/r0 12, 2026-12-08/09): with the mean
         undone of its filter, the uninformed variance as a power law of the object's power where the mean carries no
@@ -2867,7 +2878,7 @@ class Deconvolution(object):
         """The prior of object i in this batch (add_object_prior): mean, variance and the noise variance of the data, or None."""
         if self._prior_batch is None or i not in self._prior_batch:
             return None
-        M, C, F, r, p = self._prior_batch[i]
+        M, C, F, r, p = self._prior_batch[i][:5]
         dev, rdt = otf_i.device, otf_i.real.dtype
         mu = (M.to(dev) * self.npix).to(otf_i.dtype)
         C = C.to(dev, rdt)
@@ -3588,8 +3599,10 @@ class Deconvolution(object):
             for i, p in self.object_priors.items():
                 if i >= self.n_o:
                     raise ValueError(f"object prior for object {i}, but the frames have {self.n_o} objects")
-                ap, _ = util.apodize(p["mean"][:, None], self.window, gradient=self.remove_gradient_apodization)
-                self.prior_ft[i] = (torch.fft.fft2(ap[:, 0], norm=self.fft_norm).cpu(), p)
+                ap, pl = util.apodize(p["mean"][:, None], self.window, gradient=self.remove_gradient_apodization)
+                # the mean's own plane, removed with the frames' by the apodization: compute_object adds back the posterior's
+                # combination of the two planes, not the frames' alone
+                self.prior_ft[i] = (torch.fft.fft2(ap[:, 0], norm=self.fft_norm).cpu(), p, None if pl is None else pl[:, 0].cpu())
 
         # Define all basis
         self._define_basis()
@@ -3770,8 +3783,9 @@ class Deconvolution(object):
             # Anchors of the sequences of this batch, appended to the frames in compute_loss
             self._anchor_batch = {i: (D[seq], s[seq], None if F is None else F[seq]) for i, (D, s, F) in self.anchor_ft.items()} if self.anchor_ft else None
             # Object priors of the sequences of this batch (add_object_prior)
-            self._prior_batch = {i: (M[seq], p["C"][seq] if p["C"].dim() == 3 else p["C"], None if p["F"] is None else p["F"][seq], p["r"][seq], p)
-                                 for i, (M, p) in self.prior_ft.items()} if getattr(self, 'prior_ft', None) else None
+            self._prior_batch = {i: (M[seq], p["C"][seq] if p["C"].dim() == 3 else p["C"], None if p["F"] is None else p["F"][seq], p["r"][seq], p,
+                                     None if PL is None else PL[seq])
+                                 for i, (M, p, PL) in self.prior_ft.items()} if getattr(self, 'prior_ft', None) else None
 
             # Quantities of the time path that depend only on the frames of this batch (compute_object)
             self._time_constants = {}
