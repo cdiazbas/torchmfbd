@@ -36,7 +36,8 @@ from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, label
 
 __all__ = ['change_spectrum', 'fill_dead_pixels', 'select_frames', 'good_steps', 'blend_anchors', 'anchor_gate', 'anchor_weights', 'drop_far_anchors',
            'cutoff_frequency', 'restore_series', 'departure', 'flag_steps', 'band_mix', 'hybrid', 'BAND_MIX',
-           'NoiseWhitening', 'narrowband_object', 'blend_transfers', 'prior_variance', 'prior_variance_at', 'restore_gp', 'snr_flags']
+           'NoiseWhitening', 'narrowband_object', 'blend_transfers', 'prior_variance', 'prior_variance_at', 'restore_gp', 'snr_flags',
+           'psf_error_by_snr']
 
 
 def fill_dead_pixels(frames, dilate=2, sigma=6.0, margin=24, zero=1e-6):
@@ -574,7 +575,8 @@ class NoiseWhitening:
 
 
 def narrowband_object(wb_frames, nb_frames, config, anchor=None, weight=30.0, transfer=None, modes_in=None, scale=None, whitening=None,
-                      patch=128, stride=64, unpatchify_apodization=6, n_iterations=10, simultaneous_sequences=25, seed=0):
+                      patch=128, stride=64, unpatchify_apodization=6, n_iterations=10, simultaneous_sequences=25, seed=0,
+                      prior_mean=None, prior_variance=None, psf_error=0.0):
     """
     The narrow-band object of one burst restored with the PSFs of the wide-band frames taken with it, fitted with an
     anchor.
@@ -606,6 +608,15 @@ def narrowband_object(wb_frames, nb_frames, config, anchor=None, weight=30.0, tr
         Factor from the wide-band modes to the narrow-band ones; by default the wide-band wavelength over the narrow one.
     whitening : NoiseWhitening, optional
         Whitening of the narrow-band noise: the frames are whitened before the fit and the object coloured back.
+    prior_mean, prior_variance, psf_error : optional
+        A Gaussian-process prior on the narrow-band object (Deconvolution.add_object_prior): the mean (m, m) on the
+        restored object's grid, e.g. the flow blend of the good steps' narrow band (blend_anchors); its variance on the
+        Fourier grid of a patch (prior_variance_at of prior_variance on those steps); the model error of the frozen PSFs
+        counted as noise (psf_error_by_snr). With whitening, the mean is whitened and the variance multiplied by the
+        filter squared. On CHROMIS 2026-05-09 tile 4_1, Ca II K core, good steps blurred with the PSFs of other steps
+        (2026-12-10/11, semi-synthetic hold-out): with psf_error 0 the prior beat the blend and the plain fit where the
+        PSFs came from steps at 0.4-1.2 of the median SNR (0.080 / 0.046 against 0.090 / 0.086 and 0.101 / 0.051); from
+        steps at 0.04-0.12 the frames carried nothing reliable, and psf_error 10 gave the blend (0.083).
     patch, stride, unpatchify_apodization, n_iterations, simultaneous_sequences, seed :
         As restore_series (n_iterations of LBFGS for the wide band).
 
@@ -668,6 +679,18 @@ def narrowband_object(wb_frames, nb_frames, config, anchor=None, weight=30.0, tr
     torch.manual_seed(seed)
     dn.add_frames(patches(x), id_object=0, id_diversity=0, diversity=0.0)
     dn.set_neighbours(P4.neighbours())
+    if prior_mean is not None:
+        pm = np.asarray(prior_mean, dtype=np.float64)
+        if pm.shape != (m, m):
+            raise ValueError(f"prior_mean of shape {pm.shape}: expected ({m}, {m}), the restored object's grid")
+        if prior_variance is None:
+            raise ValueError("a narrow-band prior needs prior_variance (series.prior_variance_at)")
+        pm = np.pad(pm / pm.mean(), unpatchify_apodization, mode="reflect")
+        C = np.asarray(prior_variance, dtype=np.float64)
+        if whitening is not None:                   # the prior where the frames are: the mean whitened, its variance with it
+            pm = whitening.apply(pm[None])[0]
+            C = C * whitening.filter(C.shape[-2:]) ** 2
+        dn.add_object_prior(patches(pm[None])[:, 0], C.astype(np.float32), psf_error=psf_error)
     nb_modes = modes * scale
     dn.deconvolve(infer_object=False, optimizer='adam', simultaneous_sequences=simultaneous_sequences, n_iterations=1, modes_in=nb_modes)
     o = unp(dn.obj[0]).astype(np.float64)
@@ -675,6 +698,36 @@ def narrowband_object(wb_frames, nb_frames, config, anchor=None, weight=30.0, tr
     if whitening is not None:
         o = whitening.undo(o)
     return dict(object=o, wb_object=wb_obj, modes=modes, nb_modes=nb_modes)
+
+
+def psf_error_by_snr(snr, ratio=0.25, value=10.0):
+    """
+    The psf_error of a narrow-band prior (narrowband_object) for each step of a series: `value` where the step's
+    wide-band SNR (snr_flags) is below `ratio` times the median, 0 elsewhere.
+
+    With PSFs as poor as those of the worst steps (patches moved 7-12 px, a broad halo), the per-patch model misses the
+    light the halo brings from outside the patch, and the frames pull the object off the truth whatever the prior's
+    variance; counted as noise, that error lets the prior take over. Measured on CHROMIS 2026-05-09 tile 4_1, Ca II K
+    core (2026-12-11): the best psf_error was 10 for PSFs of steps at 0.04-0.12 of the median SNR and 0 at 0.4-1.2.
+
+    Parameters
+    ----------
+    snr : array-like
+        (n_t,) the SNR of each step (snr_flags).
+    ratio : float
+        Below this fraction of the median the frames are not trusted.
+    value : float
+        The psf_error there.
+
+    Returns
+    -------
+    np.ndarray
+        (n_t,) psf_error per step.
+    """
+    s = np.asarray(snr, dtype=np.float64)
+    if s.ndim != 1 or not np.isfinite(s).all():
+        raise ValueError(f"snr: expected a finite 1-d array, got shape {s.shape}")
+    return np.where(s < ratio * np.median(s), float(value), 0.0)
 
 
 def change_spectrum(images, good, config, band=(0.05, 0.3), step=58):

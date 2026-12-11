@@ -258,3 +258,35 @@ def test_drop_far_anchors_only_at_good_steps_anchored_from_afar():
     assert list(np.flatnonzero(out == 0)) == [5, 9]
     assert np.all(w == 30.0)                                                    # the input is not changed
     assert list(np.flatnonzero(series.drop_far_anchors(w, good, info, max_distance=4) == 0)) == []
+
+
+def test_narrowband_object_with_a_tight_prior_gives_its_mean():
+    # a prior far tighter than the frames: the narrow-band object is the prior's mean (through the patches and the diffraction mask)
+    with open(HERE / "joint.yaml") as f:
+        cfg = yaml.safe_load(f)
+    cfg["optimization"]["gpu"] = -1
+    cfg["optimization"]["filter_loss"] = "wiener"
+    cfg["optimization"]["half_spectrum"] = False
+    N, patch = 48, 32
+    rng = np.random.default_rng(4)
+    wb = (1.0 + 0.05 * rng.standard_normal((3, N, N))).astype(np.float32)
+    nb = (1.0 + 0.05 * rng.standard_normal((3, N, N))).astype(np.float32)
+    mean = _scene(n=N - 12, seed=11)
+    kw = dict(patch=patch, stride=16, n_iterations=1, simultaneous_sequences=100)
+    plain = series.narrowband_object(wb, nb, cfg, **kw)["object"]
+    tight = series.narrowband_object(wb, nb, cfg, prior_mean=mean, prior_variance=np.full((patch, patch), 1e-12), **kw)["object"]
+    c = lambda a, b: np.corrcoef(a[8:-8, 8:-8].ravel(), b[8:-8, 8:-8].ravel())[0, 1]
+    assert c(tight, mean) > 0.95 > c(plain, mean)
+    with pytest.raises(ValueError, match="prior_mean of shape"):
+        series.narrowband_object(wb, nb, cfg, prior_mean=np.ones((10, 10)), prior_variance=np.ones((patch, patch)), **kw)
+    with pytest.raises(ValueError, match="prior_variance"):
+        series.narrowband_object(wb, nb, cfg, prior_mean=mean, **kw)
+
+
+def test_psf_error_by_snr():
+    snr = np.array([20.0, 18.0, 2.0, 0.7, 6.9, 21.0, 19.0])
+    r = series.psf_error_by_snr(snr)
+    assert list(r) == [0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 0.0]          # 0.25 x median 19 = 4.75
+    assert list(series.psf_error_by_snr(snr, ratio=0.5, value=3.0)) == [0.0, 0.0, 3.0, 3.0, 3.0, 0.0, 0.0]
+    with pytest.raises(ValueError):
+        series.psf_error_by_snr(snr[None])
